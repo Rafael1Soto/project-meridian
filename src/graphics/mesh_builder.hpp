@@ -321,32 +321,37 @@ struct RawMeshBuilder {
 // Complete NASA-Punk 3D Asset Repository
 class MeshLibrary {
 public:
-    MeshBundle shipCalypso;    // MMC-100 Starter / Hero Shuttle (Concept 01 inspired!)
-    MeshBundle shipBroadsword; // ALO-62 Patrol & Assault Corvette
-    MeshBundle shipBoreas;     // KHW-54 Medium Bulk Freighter (Concept 01 background!)
-    MeshBundle shipPebble;     // KHW-18 Prospector
-    MeshBundle shipTrencher;   // VHI-140 Bulk Ore-Hauler
-    MeshBundle shipJackal;     // DRF-11 Driftborn Raider
-    MeshBundle shipMantis;     // K-03 Kestrel Swarm Drone
+    MeshBundle shipCalypso;       // MMC-100 Starter / Hero Shuttle
+    MeshBundle shipBroadsword;    // ALO-62 Patrol & Assault Corvette
+    MeshBundle shipBoreas;        // KHW-54 Medium Bulk Freighter
+    MeshBundle shipPebble;        // KHW-18 Prospector
+    MeshBundle shipTrencher;      // VHI-140 Bulk Ore-Hauler / Class L Frigate
+    MeshBundle shipJackal;        // DRF-11 / S-Class Fighter
+    MeshBundle shipMantis;        // K-03 Kestrel Swarm Interceptor
+    MeshBundle shipHeliosYacht;   // SOL-48 Helios Dart / Corona Stealth EW Craft
+    MeshBundle shipCapitalXL;     // ALO-380 Vanguard / XL Siege Destroyer & Super-Freighter
+    MeshBundle shipFlagshipXXL;   // ALO-960 Sovereign / VHI-880 Titan Mobile Drydock Carrier
+    MeshBundle shipKestrelCapital;// K-06 Synapse / K-07 Bastion / K-08 Anvil / K-09 Monolith
 
     MeshBundle stationPortVesper;
     MeshBundle stationCinderGate;
     MeshBundle stationFoundry09;
+    MeshBundle stationKestrelHive;   // KH-1 / KH-2 Brutalist Kestrel Array Hive Fabricator!
+    MeshBundle stationPlayerModular; // Player Sovereign Modular Station HQ (Dock + Habitat + CIC + MOD-18)!
     MeshBundle derelictIndomitable;
 
-    MeshBundle walkableCockpitAndInterior; // 1:1 Flight Deck + Aft P-Grid Engineering Corridor!
-    MeshBundle vesperaTerrain;             // Vespera-II Shackleton-4 Crater Heightfield + Boulders
-    MeshBundle shackleton4Outpost;         // Geodesic Domes, Cryo Tanks, Solar Arrays & 3km Mass-Driver!
-    MeshBundle arv6RoverBody;              // ARV-6 "Pathfinder" 6-Wheel Pressurized Lunar Rover
-    MeshBundle arv6RoverWheel;             // Spinning Chevron-Treaded Lunar Wheel
-    MeshBundle massDriverPod;              // Glowing 16-SCU Orbital Ore Launch Pod
-    MeshBundle portVesperConcourse;        // Walkable Vaulted Concourse, Hydroponics, Drydock Window & Burnout!
-    MeshBundle magLevTram;                 // Animated NASA-Punk Spine Tram Car
-    MeshBundle drydockGantry;              // External Berth 01 Drydock Gantry seen outside Concourse window
-    MeshBundle npcCrewFigure;              // Articulated NASA-Punk Spacesuit / Deckhand Specialist
+    MeshBundle walkableCockpitAndInterior;
+    MeshBundle vesperaTerrain;
+    MeshBundle shackleton4Outpost;
+    MeshBundle arv6RoverBody;
+    MeshBundle arv6RoverWheel;
+    MeshBundle massDriverPod;
+    MeshBundle portVesperConcourse;
+    MeshBundle magLevTram;
+    MeshBundle drydockGantry;
+    MeshBundle npcCrewFigure;
     std::array<MeshBundle, 4> asteroids;
 
-    // Primitive meshes for planets, rings, plumes, beams
     MeshPart planetSphere;
     MeshPart ringDisk;
     MeshPart plumeCone;
@@ -360,10 +365,16 @@ public:
         buildPebble(shipPebble);
         buildFighter(shipJackal, false);
         buildFighter(shipMantis, true);
+        buildHeliosStealthYacht(shipHeliosYacht);
+        buildCapitalXL(shipCapitalXL);
+        buildFlagshipXXL(shipFlagshipXXL);
+        buildKestrelCapital(shipKestrelCapital);
 
         buildPortVesper(stationPortVesper);
         buildCinderGate(stationCinderGate);
         buildFoundry09(stationFoundry09);
+        buildKestrelHive(stationKestrelHive);
+        buildPlayerModularStation(stationPlayerModular);
         buildDerelict(derelictIndomitable);
         buildWalkableShipInterior(walkableCockpitAndInterior);
 
@@ -378,26 +389,22 @@ public:
 
         for (int i = 0; i < 4; ++i) buildAsteroid(asteroids[i], i);
 
-        // High-tessellation planet sphere
         {
             RawMeshBuilder b;
             b.addSphere({0, 0, 0}, 1.0f, 56, 84, {1, 1, 1, 0}, 1.0f);
             planetSphere = b.upload(MaterialId::AsteroidRock);
         }
-        // Ring quad in XZ plane
         {
             RawMeshBuilder b;
             float r = 2.6f;
             b.addQuad({-r, 0, -r}, {r, 0, -r}, {r, 0, r}, {-r, 0, r}, {0, 0}, {1, 0}, {1, 1}, {0, 1});
             ringDisk = b.upload(MaterialId::AsteroidRock);
         }
-        // Volumetric rocket plume cone (open tip at z=0, expands to z=+1)
         {
             RawMeshBuilder b;
             b.addCylinder({0, 0, 0}, {0, 0, 1.0f}, 0.24f, 0.92f, 18, false, {1, 1, 1, 1}, 4.0f);
             plumeCone = b.upload(MaterialId::RadiatorFin);
         }
-        // Unit cube for laser beams / sparks
         {
             RawMeshBuilder b;
             b.addBox({0, 0, 0}, {0.5f, 0.5f, 0.5f});
@@ -406,16 +413,36 @@ public:
     }
 
     const MeshBundle& getShipMesh(ShipArchetype a) const {
-        switch (a) {
-            case ShipArchetype::Calypso: return shipCalypso;
-            case ShipArchetype::Broadsword: return shipBroadsword;
-            case ShipArchetype::Boreas: return shipBoreas;
-            case ShipArchetype::Pebble: return shipPebble;
-            case ShipArchetype::Trencher: return shipTrencher;
-            case ShipArchetype::Jackal: return shipJackal;
-            case ShipArchetype::Mantis: return shipMantis;
+        const auto& sp = getShipSpec(a);
+        if (a == ShipArchetype::Calypso) return shipCalypso;
+        if (a == ShipArchetype::Pebble || a == ShipArchetype::Mule4 || a == ShipArchetype::Remora) return shipPebble;
+        if (a == ShipArchetype::HeliosDart || a == ShipArchetype::Corona || a == ShipArchetype::WaspII) return shipHeliosYacht;
+        if (a == ShipArchetype::Mantis) return shipMantis;
+        if (sp.primaryFaction == Faction::Kestrel) return shipKestrelCapital;
+        switch (sp.visualClass) {
+            case HullVisualClass::SnubTug:     return shipPebble;
+            case HullVisualClass::Shuttle:     return shipCalypso;
+            case HullVisualClass::Fighter:     return shipJackal;
+            case HullVisualClass::FreighterM:  return shipBoreas;
+            case HullVisualClass::CorvetteM:   return shipBroadsword;
+            case HullVisualClass::FrigateL:    return shipTrencher;
+            case HullVisualClass::CapitalXL:   return shipCapitalXL;
+            case HullVisualClass::FlagshipXXL: return shipFlagshipXXL;
+            case HullVisualClass::KestrelUnit: return shipKestrelCapital;
         }
         return shipCalypso;
+    }
+
+    float getShipVisualScale(ShipArchetype a) const {
+        const auto& sp = getShipSpec(a);
+        if (a == ShipArchetype::Mule4 || a == ShipArchetype::Remora || a == ShipArchetype::Stiletto) return 0.62f;
+        if (a == ShipArchetype::Monolith) return 2.4f;
+        if (a == ShipArchetype::Anvil) return 1.55f;
+        if (a == ShipArchetype::Bastion) return 1.15f;
+        if (a == ShipArchetype::Synapse || a == ShipArchetype::Leech) return 0.85f;
+        if (sp.visualClass == HullVisualClass::FlagshipXXL) return 1.35f;
+        if (sp.visualClass == HullVisualClass::CapitalXL) return 1.15f;
+        return 1.0f;
     }
 
 private:
@@ -1384,6 +1411,205 @@ private:
         dst.parts.push_back(suit.upload(MaterialId::QuiltedNomex, {0.92f, 0.90f, 0.86f}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 1.0f, 1.0f, true));
         dst.parts.push_back(visor.upload(MaterialId::KaptonGold, {1.0f, 0.88f, 0.52f}, 0.15f, 1.0f, 0.2f, {0, 0, 0}, 1.0f, 1.0f, true));
         dst.parts.push_back(pack.upload(MaterialId::CeramicHull, {0.82f, 0.84f, 0.86f}, 0.8f, 1.0f, 1.0f, {0, 0, 0}, 1.0f, 1.0f, true));
+    }
+
+    // SOL-48 "Helios Dart" & SOL-19 "Corona" Chined Graphite & Gold-Kapton Stealth EW Craft (Doc 09 & 3D Sheet 25)
+    void buildHeliosStealthYacht(MeshBundle& dst) {
+        RawMeshBuilder dark, kapton, solar, radiator, lights;
+        dark.addTaperedHull({0, 0, 0}, 14.0f, -20.0f, 5.2f, 1.9f, 0.6f, 0.45f, {1, 1, 1, 0}, 0.14f);
+        kapton.addTaperedHull({0, 1.05f, 2.0f}, 10.0f, -11.0f, 3.8f, 0.9f, 0.5f, 0.25f, {1, 1, 1, 0}, 0.35f);
+        // Swept chined stealth solar wings
+        solar.addBox({ 9.5f, -0.2f, 5.0f}, {6.8f, 0.12f, 4.4f}, Quat::fromEuler(0, 0.35f, -0.10f));
+        solar.addBox({-9.5f, -0.2f, 5.0f}, {6.8f, 0.12f, 4.4f}, Quat::fromEuler(0, -0.35f, 0.10f));
+        // Recessed stealth cryo-baffle radiators
+        radiator.addBox({ 3.8f, 1.1f, 10.5f}, {0.10f, 1.0f, 3.2f}, Quat::fromEuler(0, 0, -0.4f));
+        radiator.addBox({-3.8f, 1.1f, 10.5f}, {0.10f, 1.0f, 3.2f}, Quat::fromEuler(0, 0,  0.4f));
+        // Twin hooded stealth exhaust troughs
+        dark.addBox({ 2.4f, 0.0f, 15.0f}, {1.6f, 0.7f, 2.2f});
+        dark.addBox({-2.4f, 0.0f, 15.0f}, {1.6f, 0.7f, 2.2f});
+        lights.addBox({ 2.4f, 0.0f, 16.4f}, {1.2f, 0.32f, 0.2f}, Quat::identity(), {0.35f, 0.82f, 1.0f, 1.0f});
+        lights.addBox({-2.4f, 0.0f, 16.4f}, {1.2f, 0.32f, 0.2f}, Quat::identity(), {0.35f, 0.82f, 1.0f, 1.0f});
+
+        dst.parts.push_back(dark.upload(MaterialId::DarkComposite, {0.42f, 0.44f, 0.48f}, 0.65f, 1.0f, 1.0f));
+        dst.parts.push_back(kapton.upload(MaterialId::KaptonGold, {1.0f, 0.92f, 0.72f}, 0.85f, 1.0f, 1.45f));
+        dst.parts.push_back(solar.upload(MaterialId::SolarPanel));
+        dst.parts.push_back(radiator.upload(MaterialId::RadiatorFin, {1, 1, 1}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 0.30f, 1.0f, false, true));
+        dst.parts.push_back(lights.upload(MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {0.38f, 0.85f, 1.0f}, 5.0f));
+    }
+
+    // Class XL Capital Siege Destroyer & Super-Freighter (ALO-380 Vanguard / SOL-360 Solstice-IX / KHW-440 Goliath)
+    void buildCapitalXL(MeshBundle& dst) {
+        RawMeshBuilder ceramic, kapton, truss, dark, windows, radiator, hazard, lights;
+        // Twin armored forward spinal railgun prongs framing a central accelerator trench!
+        ceramic.addTaperedHull({ 11.5f, 0.0f, -20.0f}, 36.0f, -58.0f, 8.0f, 7.2f, 4.5f, 3.8f, {1, 1, 1, 0}, 0.08f);
+        ceramic.addTaperedHull({-11.5f, 0.0f, -20.0f}, 36.0f, -58.0f, 8.0f, 7.2f, 4.5f, 3.8f, {1, 1, 1, 0}, 0.08f);
+        // Central spinal accelerator rail & glowing blue superconducting coils
+        truss.addTrussSegment({0, 0, -76.0f}, {0, 0, 48.0f}, 11.0f, 9.0f, 0.95f, 12);
+        for (float cz = -68.0f; cz <= -18.0f; cz += 12.0f) {
+            lights.addTorus({0, 0, cz}, {0, 0, 1}, 4.8f, 0.65f, 18, 6, {0.28f, 0.78f, 1.0f, 1.0f});
+        }
+        // Midship propellant drum bay holding 8 huge Gold Kapton cryogenic spheres!
+        for (int ix : {-1, 1}) {
+            for (int iz = 0; iz < 4; ++iz) {
+                kapton.addSphere({ix * 13.5f, 0.0f, 8.0f + iz * 11.0f}, 5.0f, 14, 18, {1, 1, 1, 0}, 2.4f);
+            }
+        }
+        // Armored Aft Citadel & Elevated Command Bridge Tower
+        ceramic.addBox({0, 2.0f, 44.0f}, {22.0f, 13.0f, 24.0f}, Quat::identity(), {1, 1, 1, 0}, 0.06f);
+        windows.addBox({0, 19.5f, 34.0f}, {12.5f, 5.2f, 9.0f}, Quat::identity(), {1, 1, 1, 0}, 0.08f);
+        hazard.addTorus({ 22.5f, 0.0f, 34.0f}, { 1, 0, 0}, 5.5f, 0.9f, 20, 8);
+        hazard.addTorus({-22.5f, 0.0f, 34.0f}, {-1, 0, 0}, 5.5f, 0.9f, 20, 8);
+        // 4 Broadside Heavy Turrets
+        for (int sx : {-1, 1}) {
+            for (float tz : {-24.0f, 12.0f}) {
+                dark.addBox({sx * 14.0f, 8.8f, tz}, {3.2f, 1.8f, 3.8f});
+                truss.addCylinder({sx * 14.0f, 9.0f, tz - 2.5f}, {sx * 14.0f, 9.0f, tz - 13.0f}, 0.45f, 0.35f, 8);
+            }
+        }
+        // Massive Dual-Deck Radiator Wings
+        radiator.addBox({ 31.0f,  9.5f, 44.0f}, {14.0f, 0.45f, 18.0f}, Quat::fromEuler(0, 0,  0.22f));
+        radiator.addBox({-31.0f,  9.5f, 44.0f}, {14.0f, 0.45f, 18.0f}, Quat::fromEuler(0, 0, -0.22f));
+        radiator.addBox({ 31.0f, -9.5f, 44.0f}, {14.0f, 0.45f, 18.0f}, Quat::fromEuler(0, 0, -0.22f));
+        radiator.addBox({-31.0f, -9.5f, 44.0f}, {14.0f, 0.45f, 18.0f}, Quat::fromEuler(0, 0,  0.22f));
+        // 6 Giant Capital MPD Engine Bells
+        for (int ix = -1; ix <= 1; ++ix) {
+            for (int iy : {-1, 1}) {
+                Vec3 bo{ix * 11.5f, iy * 6.5f, 68.0f};
+                dark.addCylinder(bo, bo + Vec3{0, 0, 12.0f}, 3.2f, 5.4f, 16, false);
+                lights.addCylinder(bo + Vec3{0, 0, 1.0f}, bo + Vec3{0, 0, 4.0f}, 2.8f, 2.2f, 12, true, {0.42f, 0.80f, 1.0f, 1.0f});
+            }
+        }
+
+        dst.parts.push_back(ceramic.upload(MaterialId::CeramicHull, {0.90f, 0.92f, 0.95f}));
+        dst.parts.push_back(kapton.upload(MaterialId::KaptonGold, {1.0f, 0.95f, 0.84f}, 0.9f, 1.0f, 1.4f));
+        dst.parts.push_back(truss.upload(MaterialId::TitaniumTruss, {0.82f, 0.85f, 0.89f}));
+        dst.parts.push_back(dark.upload(MaterialId::DarkComposite));
+        dst.parts.push_back(windows.upload(MaterialId::StationWindows, {0.94f, 0.95f, 0.97f}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 3.0f));
+        dst.parts.push_back(hazard.upload(MaterialId::HazardCollar));
+        dst.parts.push_back(radiator.upload(MaterialId::RadiatorFin, {1, 1, 1}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 0.48f, 1.0f, false, true));
+        dst.parts.push_back(lights.upload(MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {0.40f, 0.82f, 1.0f}, 5.5f));
+    }
+
+    // Class XXL Fleet Carrier & Mobile Drydock (ALO-960 Sovereign / VHI-880 Titan — Doc 09 & 3D Sheet 20!)
+    void buildFlagshipXXL(MeshBundle& dst) {
+        RawMeshBuilder ceramic, kapton, truss, dark, windows, radiator, solar, lights;
+        // Colossal Split-Hull Twin Carrier Catamaran Booms cradling an Open Internal Drydock Flight Deck!
+        ceramic.addBox({ 34.0f, 0.0f, -12.0f}, {16.0f, 18.0f, 118.0f}, Quat::identity(), {1, 1, 1, 0}, 0.04f);
+        ceramic.addBox({-34.0f, 0.0f, -12.0f}, {16.0f, 18.0f, 118.0f}, Quat::identity(), {1, 1, 1, 0}, 0.04f);
+        // Open Drydock Gantry Arches spanning the central 36m-wide carrier runway!
+        for (float az = -110.0f; az <= 80.0f; az += 38.0f) {
+            truss.addTrussSegment({-26.0f, 22.0f, az}, {26.0f, 22.0f, az}, 6.0f, 6.0f, 1.1f, 4);
+            truss.addTrussSegment({-26.0f, -20.0f, az}, {26.0f, -20.0f, az}, 6.0f, 6.0f, 1.1f, 4);
+            lights.addSphere({ 18.0f, 16.0f, az}, 1.4f, 6, 6, {1.0f, 0.72f, 0.22f, 1.0f});
+            lights.addSphere({-18.0f, 16.0f, az}, 1.4f, 6, 6, {1.0f, 0.72f, 0.22f, 1.0f});
+        }
+        // Central Habitat Centrifuge Ring mounted mid-spine!
+        windows.addTorus({0, 0, 42.0f}, {0, 0, 1}, 44.0f, 6.5f, 36, 12, {1, 1, 1, 0}, 12.0f, 2.0f);
+        // Dual Admiral Bridge Superstructures (Starboard & Aft)
+        windows.addBox({34.0f, 26.0f, 48.0f}, {11.0f, 9.5f, 18.0f}, Quat::identity(), {1, 1, 1, 0}, 0.06f);
+        windows.addBox({-34.0f, 26.0f, 48.0f}, {11.0f, 9.5f, 18.0f}, Quat::identity(), {1, 1, 1, 0}, 0.06f);
+        // 12 Mammoth Gold Kapton Propellant Spheres slung outboard
+        for (int ix : {-1, 1}) {
+            for (int iz = 0; iz < 6; ++iz) {
+                kapton.addSphere({ix * 54.0f, -4.0f, -65.0f + iz * 26.0f}, 9.5f, 14, 18, {1, 1, 1, 0}, 2.4f);
+            }
+        }
+        // Massive Aft Engineering Block & 8 Mammoth Thruster Bells
+        ceramic.addBox({0, 0, 118.0f}, {46.0f, 22.0f, 24.0f}, Quat::identity(), {1, 1, 1, 0}, 0.05f);
+        for (int ix = -3; ix <= 3; ix += 2) {
+            for (int iy : {-1, 1}) {
+                Vec3 bo{ix * 11.0f, iy * 10.0f, 142.0f};
+                dark.addCylinder(bo, bo + Vec3{0, 0, 18.0f}, 4.8f, 7.6f, 16, false);
+                lights.addCylinder(bo + Vec3{0, 0, 1.5f}, bo + Vec3{0, 0, 6.0f}, 4.2f, 3.2f, 12, true, {0.42f, 0.80f, 1.0f, 1.0f});
+            }
+        }
+        radiator.addBox({ 68.0f, 16.0f, 98.0f}, {26.0f, 0.8f, 32.0f});
+        radiator.addBox({-68.0f, 16.0f, 98.0f}, {26.0f, 0.8f, 32.0f});
+        solar.addBox({0, 44.0f, -35.0f}, {54.0f, 0.6f, 24.0f});
+
+        dst.parts.push_back(ceramic.upload(MaterialId::CeramicHull, {0.90f, 0.92f, 0.95f}));
+        dst.parts.push_back(kapton.upload(MaterialId::KaptonGold, {1.0f, 0.94f, 0.82f}, 0.9f, 1.0f, 1.45f));
+        dst.parts.push_back(truss.upload(MaterialId::TitaniumTruss, {0.80f, 0.83f, 0.87f}));
+        dst.parts.push_back(dark.upload(MaterialId::DarkComposite));
+        dst.parts.push_back(windows.upload(MaterialId::StationWindows, {0.94f, 0.95f, 0.97f}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 3.2f));
+        dst.parts.push_back(solar.upload(MaterialId::SolarPanel));
+        dst.parts.push_back(radiator.upload(MaterialId::RadiatorFin, {1, 1, 1}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 0.50f, 1.0f, false, true));
+        dst.parts.push_back(lights.upload(MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {0.48f, 0.84f, 1.0f}, 6.0f));
+    }
+
+    // Kestrel Array Brutalist Autonomous Capital (K-06 Synapse / K-07 Bastion / K-08 Anvil / K-09 Monolith — Doc 13!)
+    void buildKestrelCapital(MeshBundle& dst) {
+        RawMeshBuilder obsidian, truss, copper, coreEye;
+        // Asymmetric brutalist unpolished raw titanium/obsidian armor slabs bolted to exposed lattice girders!
+        truss.addTrussSegment({0, 0, -48.0f}, {0, 0, 48.0f}, 16.0f, 14.0f, 1.15f, 9);
+        obsidian.addBox({-9.5f,  4.0f, -18.0f}, {5.2f, 8.8f, 24.0f}, Quat::fromEuler(0.04f, 0.06f, 0.12f));
+        obsidian.addBox({ 10.5f, -3.5f,   8.0f}, {6.0f, 9.5f, 28.0f}, Quat::fromEuler(-0.05f, -0.04f, -0.10f));
+        obsidian.addBox({ 0.0f,  11.5f,  14.0f}, {12.0f, 3.8f, 18.0f}, Quat::identity());
+        // Exposed forward kinetic grapple claws / rail arms
+        truss.addCylinder({-8.5f, 0, -44.0f}, {-13.5f, 3.0f, -68.0f}, 1.6f, 0.7f, 6);
+        truss.addCylinder({ 8.5f, 0, -44.0f}, { 13.5f,-3.0f, -68.0f}, 1.6f, 0.7f, 6);
+        // Superconducting copper-niobium external busbars!
+        copper.addCylinder({-6.0f, 8.5f, -38.0f}, {-6.0f, 8.5f, 42.0f}, 0.85f, 0.85f, 8);
+        copper.addCylinder({ 6.0f,-8.5f, -38.0f}, { 6.0f,-8.5f, 42.0f}, 0.85f, 0.85f, 8);
+        // Dull amber-red Directive 04-OMEGA heuristic optical core!
+        coreEye.addSphere({0, 0, -36.0f}, 4.6f, 14, 18, {1.0f, 0.24f, 0.06f, 1.0f});
+        coreEye.addTorus({0, 0, -24.0f}, {0, 0, 1}, 12.5f, 0.85f, 20, 8, {1.0f, 0.26f, 0.06f, 1.0f});
+
+        dst.parts.push_back(obsidian.upload(MaterialId::DarkComposite, {0.36f, 0.36f, 0.38f}, 0.85f, 1.0f, 1.2f));
+        dst.parts.push_back(truss.upload(MaterialId::TitaniumTruss, {0.54f, 0.56f, 0.58f}));
+        dst.parts.push_back(copper.upload(MaterialId::KaptonGold, {0.92f, 0.52f, 0.26f}, 0.45f, 1.0f, 0.9f));
+        dst.parts.push_back(coreEye.upload(MaterialId::DarkComposite, {0.1f, 0.05f, 0.05f}, 0.2f, 0.1f, 0.1f, {1.0f, 0.24f, 0.06f}, 7.0f));
+    }
+
+    // KH-1 / KH-2 Kestrel Hive Fabricator Megastructure (Doc 13 §4 & Concept Art 09!)
+    void buildKestrelHive(MeshBundle& dst) {
+        RawMeshBuilder obsidian, truss, copper, coreEye;
+        float R = 280.0f;
+        truss.addTorus({0, 0, 0}, {0, 1, 0}, R, 22.0f, 36, 8);
+        truss.addTorus({0, 0, 0}, {1, 0, 0}, R * 0.78f, 18.0f, 32, 8);
+        for (int i = 0; i < 12; ++i) {
+            float a = (static_cast<float>(i) / 12.0f) * TAUf;
+            Vec3 p{std::cos(a) * R, 0.0f, std::sin(a) * R};
+            obsidian.addBox(p, {24.0f, 52.0f, 24.0f}, Quat::fromAxisAngle({0, 1, 0}, a));
+            copper.addCylinder(p, {0, 0, 0}, 3.2f, 2.5f, 8);
+        }
+        coreEye.addSphere({0, 0, 0}, 58.0f, 20, 28, {1.0f, 0.22f, 0.05f, 1.0f});
+        coreEye.addTorus({0, 0, 0}, {0, 1, 0}, R - 34.0f, 4.5f, 36, 8, {1.0f, 0.28f, 0.08f, 1.0f});
+
+        dst.parts.push_back(obsidian.upload(MaterialId::DarkComposite, {0.34f, 0.34f, 0.36f}));
+        dst.parts.push_back(truss.upload(MaterialId::TitaniumTruss, {0.58f, 0.58f, 0.60f}));
+        dst.parts.push_back(copper.upload(MaterialId::KaptonGold, {0.95f, 0.54f, 0.24f}, 0.5f, 1.0f, 1.0f));
+        dst.parts.push_back(coreEye.upload(MaterialId::DarkComposite, {0.1f, 0.05f, 0.05f}, 0.2f, 0.1f, 0.1f, {1.0f, 0.24f, 0.05f}, 7.5f));
+    }
+
+    // Player Sovereign Modular Station HQ (Doc 15 & Doc 20 §4: Docking Ring + Habitat + CIC Admin Spire + MOD-18!)
+    void buildPlayerModularStation(MeshBundle& dst) {
+        RawMeshBuilder ceramic, truss, windows, kapton, solar, hazard, emeraldLights;
+        // Central SSI Octagonal Spine
+        truss.addTrussSegment({-160, 0, 0}, {160, 0, 0}, 20.0f, 20.0f, 1.2f, 10);
+        // MOD-01 UDC-4 Docking Ring & MOD-03 Centrifuge Habitat
+        windows.addTorus({-70, 0, 0}, {1, 0, 0}, 68.0f, 10.0f, 36, 12, {1, 1, 1, 0}, 10.0f, 2.0f);
+        hazard.addTorus({-164, 0, 0}, {1, 0, 0}, 18.0f, 2.5f, 24, 8);
+        // MOD-06 Armored CIC / Administration Sovereignty Spire!
+        ceramic.addBox({0, 48, 0}, {24, 34, 24});
+        windows.addBox({0, 74, 0}, {18, 12, 18});
+        // MOD-18 Research & Ship Modding Lab Teardown Bay
+        ceramic.addBox({85, 0, 0}, {34, 22, 26});
+        kapton.addSphere({85, -34, 0}, 14.0f, 14, 18);
+        // MOD-11 Solar & Radiator Wings
+        solar.addBox({0, -76, 0}, {85, 32, 1.2f});
+        // Sovereign Emerald Empire Navigation Beacons!
+        emeraldLights.addSphere({0, 92, 0}, 3.6f, 10, 10, {0.22f, 0.96f, 0.56f, 1.0f});
+        emeraldLights.addSphere({164, 0, 0}, 3.2f, 10, 10, {0.22f, 0.96f, 0.56f, 1.0f});
+        emeraldLights.addSphere({-164, 0, 0}, 3.2f, 10, 10, {0.22f, 0.96f, 0.56f, 1.0f});
+
+        dst.parts.push_back(ceramic.upload(MaterialId::CeramicHull, {0.92f, 0.94f, 0.96f}));
+        dst.parts.push_back(truss.upload(MaterialId::TitaniumTruss, {0.82f, 0.86f, 0.88f}));
+        dst.parts.push_back(windows.upload(MaterialId::StationWindows, {0.92f, 0.96f, 0.94f}, 1.0f, 1.0f, 1.0f, {0, 0, 0}, 3.2f));
+        dst.parts.push_back(kapton.upload(MaterialId::KaptonGold, {1.0f, 0.94f, 0.82f}, 0.9f, 1.0f, 1.4f));
+        dst.parts.push_back(solar.upload(MaterialId::SolarPanel));
+        dst.parts.push_back(hazard.upload(MaterialId::HazardCollar));
+        dst.parts.push_back(emeraldLights.upload(MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {0.22f, 0.96f, 0.56f}, 6.5f));
     }
 };
 

@@ -1,23 +1,35 @@
-# Project MERIDIAN — Cinder Reach (System S-14)
+# Project MERIDIAN — Complete Edition (System S-01 to S-36)
 
-A **100% pure C++20 + OpenGL 3.3 Core** photorealistic NASA-punk first-person space simulation, planetary rover sandbox, walkable orbital hub, and living-universe economy engine built directly from the **Project MERIDIAN — Game Design Bible**.
+A **100% pure C++20 + OpenGL 3.3 Core** photorealistic NASA-punk space simulation, planetary multi-biome rover sandbox, walkable station concourse, fleet/empire command, and living-universe economy engine built directly from the complete **Project MERIDIAN — Game Design Bible (Docs 00–22)**.
 
-## Features Implemented
-- **64-Bit Heliocentric Coordinates & Camera-Relative 32-Bit Rendering** (`Doc 08 §1.1`): Seamless traversal across all **7 Zones of Cinder Reach (System S-14)** (`Doc 10`) with zero loading screens and zero floating-point vertex jitter.
-- **Photorealistic PBR + HDR + SSAO Pipeline** (`Doc 06`):
-  - Cook-Torrance microfacet GGX BRDF with **15 procedural 512px PBR texture sets** (Albedo, Sobel Tangent Normal, AO/Roughness/Metallic ORM, and Emissive): Silica Ceramic Panels, Crinkled Gold Kapton MLI, Brushed Titanium Trusses, UDC-4 Hazard Stripes, Quilted Nomex Bulkheads, Accordion Thermal Radiators, Cratered Asteroid Regolith, Lunar Surface Regolith, Vertical Hydroponics, and Chevron Rover Treads.
-  - 2048×2048 PCF Hard-Vacuum Solar Shadow Mapping, **Real Depth-Buffer SSAO**, physically modeled Planetshine bounce, procedural planetary atmospheres/craters/clouds with analytic planetary umbra ring shadows, volumetric vacuum thruster plumes & dust motes, **physicalized hull battle-scorch & unprimed zinc-chromate EVA weld-patch shaders**, Dual-Pass HDR Bloom, and ACES Filmic Tone Mapping.
-- **Seamless 6-Mode First-Person Presence** (`Doc 04, 07, 10, 15, 17`):
-  1. **5-Panel Diegetic Cockpit Flight**: 6-DOF Newtonian / Coupled IFCS (`[C]`), Slip-Drive jumps, live FBO-rendered amber-phosphor MFDs (Target Lock, P-Grid Power Triangle, 3D Spatial Radar Sphere, Hull/Pressurization Schematic, Encrypted Comms Waveform).
-  2. **Walkable 1:1 Ship Interior (`[Y]`)**: Stand up from the pilot crash-couch and walk aft down the quilted-Nomex P-Grid engineering corridor, flip physical circuit breakers (`[1]-[6]`), toggle radiator louvers (`[F]`), and cycle the pressurized UDC-4 Airlock.
-  3. **Zero-G EVA**: Step outside in full curved Helmet Visor HUD (heading tape, 3D Nav-Ball, O2/Battery/Thermal/Mag-Boots), weld your hull with the Arc-Sealant Torch (`[LMB]`) leaving physical zinc-chromate weld patches, or extract the 2261 Black-Box from *TNS Indomitable* in Zone 5.
-  4. **Vespera-II Surface Landing & `ARV-6 "Pathfinder"` 6-Wheel Rover (`[L]`)**: Touch down at **Shackleton-4 Crater Outpost**, watch the 3km **Planetary Mass-Driver** launch glowing 16-SCU titanium pods into orbit beneath a looming ringed gas giant, drive the terrain-conforming 6-wheel rover (`[V]` Chase/Cabin camera), and recover the downed VHI telemetry drone.
-  5. **Walkable Port Vesper Concourse & *The Burnout* Crew Hiring (`[U]`)**: Walk through the vaulted SSI Concourse Spine, gaze out the panoramic Drydock Viewing Gallery at your docked ship in Berth 01, watch the animated Mag-Lev Spine Tram and live Mechanical Split-Flap Departure Board, walk past vertical Hydroponics, and hire 0–5 Star NPC crew specialists at *The Burnout* Cantina (with live ship repair & cooling bonuses!).
-  6. **External Cinematic Orbit (`[V]`)**: Inspect `MMC-100 Calypso`, `KHW-18 Pebble`, `KHW-54 Boreas`, or `ALO-62 Broadsword` in orbit.
-- **X4-Style 2.5D Hex-Sector Tactical Map, Resource-Honest Economy & Fleet Orders (`[M]`)** (`Doc 07, 10, 11`): Dynamic commodity prices (including Port Vesper's +180% Silicon Wafer bottleneck), autonomous NPC & player fleet wings (*Mine Anvil Belt*, *Auto-Trade Silicon*, *Escort Flagship*, *Intercept Hostiles*), Drydock hull switching, and `1×–10×` SETA time compression.
-- **Procedural Sim-Tactile Audio Engine** (`Doc 06 §5`): Pure C++20 SDL2 audio synthesizer modeling structural hull conduction, cold-gas RCS puffs, toggle switch clicks, EVA breathing, and an adaptive Lydian analog synth + cello drone.
+## Complete Full-Game Features (Zero Slices)
+
+- **Title Screen & 8 World-Shaping Sandbox Game Starts** (`Doc 12 §2`):
+  1. *Independent Spacer* (`Fresh Charter` — Port Vesper, `MMC-100 Calypso`)
+  2. *TOD Naval Ensign* (`Commissioned Patrol` — Cinder-Gate, `ALO-44 Kestrel-IV`, TOD +20 / Police License)
+  3. *Valkyrie Indentured Miner* (`Company Debt` — Foundry-09 `S-08`, `KHW-18 Pebble`, -350,000 MC garnished debt)
+  4. *Driftborn Salvage Scion* (`Void-Born` — Broken-Chain `S-26`, `MMC-58 Drifter`, CrimeStat-2, black market)
+  5. *Helios Corporate Defector* (`Cold Run` — Helios Prime `S-22`, `SOL-48 Helios Dart`, hunted by SOL patrols)
+  6. *Frontier Syndicate Smuggler* (`Off-Manifest` — Shackleton-4 surface start, 12 SCU hot contraband)
+  7. *The Adrift Survivor* (`Zero-to-Hero Hardcore` — Zero-G EVA outside crippled `KHW-04 Mule-4`, 0 MC)
+  8. *Custom Sandbox Architect* (`Open Charter` — Meridian Drift `S-18`, `ALO-62 Broadsword`, ready to claim sovereignty)
+- **Complete 36-System Galactic Atlas & Interstellar Jump-Gate Network** (`Doc 21`):
+  - All **36 canonical star systems (`S-01 Sol` through `S-36 Omega-Core`)** across all **6 Regional Clusters**: *Coreward Terran Ring* (TOD), *The Beltline Forge* (VHI), *Frontier Drift* (FMC & Claimable Sectors `S-18`/`S-20`), *Helios Corona* (Helios), *The Rust Expanse* (Driftborn & `S-27 Rigel-9` / `S-31 Ghost-Spire`), and *The Kestrel Deadzone* (`S-32`–`S-36`).
+  - Dynamic star spectral lighting (`G2V`, `K2V`, `B8V`, `M4V`, `DA3`), live Jump-Gate transit, and permanent reopening of **Collapsed Stabilizer Rings #1 & #2** via *Operation Relink*!
+- **All 38 Canonical Spacecraft (Class XS to XXL)** (`Doc 09, 17`):
+  - Full playable & AI-piloted roster from `KHW-04 Mule-4` (XS) and `MMC-100 Calypso` (S) through `ALO-62 Broadsword` (M), `ALO-155 Aegis` & `KHW-195 Mammoth` (L), `ALO-380 Vanguard` & `SOL-360 Solstice-IX` (XL), up to `VHI-880 Titan`, `K-09 Monolith`, and `ALO-960 Sovereign` (XXL Fleet Carrier & Mobile Drydock).
+- **Photorealistic PBR + Depth-Buffer SSAO + Battle-Damage Pipeline** (`Doc 06`):
+  - Cook-Torrance microfacet GGX BRDF, **15 procedural 512px PBR texture sets**, 2048×2048 PCF Solar Shadow Mapping, **Real Depth-Buffer SSAO**, physically modeled Planetshine bounce, analytic planetary umbra ring shadows, volumetric thruster plumes & surface haze, **physicalized hull battle-scorch & unprimed zinc-chromate EVA weld-patch shaders**, Dual-Pass HDR Bloom, and ACES Filmic Tone Mapping.
+- **Seamless 6-Mode First-Person Presence & 5 Planetary Biomes** (`Doc 04, 10, 15, 21`):
+  - 5-Panel Diegetic Cockpit Flight (`FBO` amber-phosphor MFDs), 1:1 Walkable Quilted-Nomex P-Grid Engineering Corridor (`[Y]`), Zero-G EVA with Curved Helmet Visor HUD, Arc-Sealant Welder & Zero-G Personal Weapon combat (`K-04 Tick` drones & Driftborn boarders), External Cinematic Orbit (`[V]`), Walkable Station Concourse with Drydock Gallery, Mag-Lev Tram, Split-Flap Board & *The Burnout* 0–5 Star NPC Crew Hiring (`[U]`), and **`ARV-6 "Pathfinder"` Surface Rover Landing (`[L]`) across all 5 Planetary Biomes** (*Airless Cratered Regolith*, *Scorched Volcanic Sulfur*, *Cryo-Ice Geyser*, *Highland Bio-Colony*, *Irradiated Cascade/Kestrel Lattice*).
+- **M-Slate Wrist Computer (`[I]`): 19 Modular Armor Sets, 8 Personal Weapons, MOD-18 Bench & 6 Galactic Plotlines** (`Doc 12, 16, 22`):
+  - All 19 canonical armor sets with real Ballistic %, Thermal Min/Max °C, and Radiation mSv protection; 8 Zero-G personal weapons with physical recoil; Med-Pens, Anti-Rad Injectors & Redline Stims; **MOD-18 Zero-RNG Deterministic Ship Modding Bench (12 refits)** + **Air-Gapped Kestrel Firmware Sanitization Rack**; and all **6 Multi-Stage Optional Faction & Galactic Plotlines**.
+- **Empire Station Construction (15 Modules), Sector Sovereignty, EW, Contraband & Kestrel Ecology** (`Doc 13, 14, 15, 19, 20`):
+  - Construct all **14 walkable station modules + MOD-18** and install `MOD-06 Armored CIC / Admin Core` to claim **Sector Sovereignty**!
+  - Full Electronic Warfare (`[P]` Active Radar Ping, `[J]` Kestrel Synapse Mesh Severing, `[X]` Chaff/Flare Decoys, `[G]` Gravimetric Slip-Eddy Probe), 8 illicit contraband items (`ILL-01`..`ILL-08`), Customs Scans vs Faraday Holds, 4-Tier CrimeStat & Comms Relay reporting, -30..+30 Faction Diplomacy & X4 Global Orders, mass-conserving 5-Stage Kestrel Swarm Ecology, and persistent disk **Quick-Save (`[F5]`) / Quick-Load (`[F9]`)**.
 
 ## Build & Run (Linux / macOS / MSYS2)
+
 Dependencies: `CMake >= 3.20`, a C++20 compiler (`g++` / `clang++`), `SDL2`, `OpenGL`, `libpng`.
 
 ```bash
@@ -29,7 +41,7 @@ cmake --build build -j$(nproc)
 ./build/meridian
 ```
 
-Headless 1920×1080 showcase capture:
+Headless 1920×1080 12-frame full-game showcase capture:
 ```bash
 xvfb-run -a -s "-screen 0 1920x1080x24" ./build/meridian --capture-showcase ./screenshots
 ```

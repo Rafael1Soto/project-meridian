@@ -131,12 +131,21 @@ public:
         Mat4 invViewProj = invertViewProjNoTranslation(camRot, fovDeg * DEG2RADf, aspect);
 
         Vec3 sunDir = world.getSunDirectionFrom(camWorld);
-        Vec3 sunColor = {4.2f, 3.85f, 3.35f};
+        Vec3 sunColor = world.activeStarColor * 4.35f;
         Vec3 planetDir, planetCol;
         world.getPlanetShine(camWorld, planetDir, planetCol);
 
+        auto pickStationMesh = [&](int kind) -> const MeshBundle& {
+            if (kind == 1) return meshes.stationCinderGate;
+            if (kind == 2) return meshes.stationFoundry09;
+            if (kind == 6) return meshes.stationKestrelHive;
+            if (kind == 7) return meshes.stationPlayerModular;
+            return meshes.stationPortVesper;
+        };
+
         Vec3 shipRel = (player.shipPos - camWorld).toFloat();
-        float shadowExtent = (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) ? 95.0f : 320.0f;
+        float pScale = meshes.getShipVisualScale(player.shipType);
+        float shadowExtent = (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) ? (95.0f * pScale) : 320.0f;
         Vec3 lightEye = shipRel + sunDir * (shadowExtent * 1.8f);
         Vec3 lightUp = (std::fabs(sunDir.y) < 0.9f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
         Mat4 lightSpace = Mat4::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent, 1.0f, shadowExtent * 4.5f) *
@@ -148,20 +157,19 @@ public:
         // PASS 1: 2048x2048 SOLAR SHADOW MAP
         beginShadowPass(lightSpace);
         if (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) {
-            drawBundleShadow(meshes.getShipMesh(player.shipType), Mat4::trs(shipRel, player.shipRot, {1, 1, 1}));
+            drawBundleShadow(meshes.getShipMesh(player.shipType), Mat4::trs(shipRel, player.shipRot, {pScale, pScale, pScale}));
         }
         for (const auto& st : world.stations) {
             Vec3d rel = st.pos - camWorld;
-            if (rel.length() < 3200.0) {
-                const MeshBundle& sb = (st.stationKind == 1) ? meshes.stationCinderGate
-                                       : ((st.stationKind == 2) ? meshes.stationFoundry09 : meshes.stationPortVesper);
-                drawBundleShadow(sb, Mat4::trs(rel.toFloat(), st.rot, {1, 1, 1}), st.centrifugeAngle);
+            if (rel.length() < 3400.0) {
+                drawBundleShadow(pickStationMesh(st.stationKind), Mat4::trs(rel.toFloat(), st.rot, {1, 1, 1}), st.centrifugeAngle);
             }
         }
         for (const auto& sh : world.ships) {
             Vec3d rel = sh.pos - camWorld;
-            if (rel.length() < 1200.0) {
-                drawBundleShadow(meshes.getShipMesh(sh.archetype), Mat4::trs(rel.toFloat(), sh.rot, {1, 1, 1}));
+            if (rel.length() < 1600.0) {
+                float sc = meshes.getShipVisualScale(sh.archetype);
+                drawBundleShadow(meshes.getShipMesh(sh.archetype), Mat4::trs(rel.toFloat(), sh.rot, {sc, sc, sc}));
             }
         }
         glCullFace(GL_BACK);
@@ -181,7 +189,8 @@ public:
         for (const auto& b : world.bodies) {
             Vec3d rel = b.pos - camWorld;
             if (rel.length() > 280000.0) continue;
-            drawPlanetBody(b.bodyType, rel.toFloat(), b.radius, b.rotationAngle, b.hasRings,
+            int shaderBody = (b.bodyType == 5) ? 4 : b.bodyType;
+            drawPlanetBody(shaderBody, rel.toFloat(), b.radius, b.rotationAngle, b.hasRings,
                            b.ringTilt, b.ringInner, b.ringOuter, viewProj, sunDir, sunColor, timeSec);
         }
         for (const auto& b : world.bodies) {
@@ -198,9 +207,7 @@ public:
         for (const auto& st : world.stations) {
             Vec3d rel = st.pos - camWorld;
             if (rel.length() > 14000.0) continue;
-            const MeshBundle& sb = (st.stationKind == 1) ? meshes.stationCinderGate
-                                   : ((st.stationKind == 2) ? meshes.stationFoundry09 : meshes.stationPortVesper);
-            drawPbrBundle(sb, Mat4::trs(rel.toFloat(), st.rot, {1, 1, 1}), mfds, 0.35f, st.centrifugeAngle, 0.2f);
+            drawPbrBundle(pickStationMesh(st.stationKind), Mat4::trs(rel.toFloat(), st.rot, {1, 1, 1}), mfds, 0.35f, st.centrifugeAngle, 0.2f);
         }
         for (const auto& ast : world.asteroids) {
             Vec3d rel = ast.pos - camWorld;
@@ -215,15 +222,27 @@ public:
             float pulse = 0.35f + 0.65f * std::max(0.0f, std::sin(der.beaconPhase));
             drawPbrBundle(meshes.derelictIndomitable, Mat4::trs(rel.toFloat(), der.rot, {1, 1, 1}), mfds, pulse, 0.0f, 0.9f, {0, 0, 0}, 0.78f, 0.25f);
         }
+        // EVA Hostile Units (K-04 Tick Drones & Driftborn Boarders!)
+        for (const auto& eh : world.evaHostiles) {
+            if (eh.destroyed) continue;
+            Vec3d rel = eh.pos - camWorld;
+            if (rel.length() > 800.0) continue;
+            const MeshBundle& mb = eh.isKestrelTick ? meshes.shipMantis : meshes.npcCrewFigure;
+            float sc = eh.isKestrelTick ? 0.16f : 1.0f;
+            drawPbrBundle(mb, Mat4::trs(rel.toFloat(), Quat::fromEuler(0, timeSec * 1.1f, 0), {sc, sc, sc}),
+                          mfds, 0.8f, 0.0f, 0.4f, eh.isKestrelTick ? Vec3{1.0f, 0.25f, 0.08f} : Vec3{0, 0, 0});
+        }
         for (const auto& sh : world.ships) {
             Vec3d rel = sh.pos - camWorld;
-            if (rel.length() > 8500.0) continue;
+            if (rel.length() > 11000.0) continue;
+            float sc = meshes.getShipVisualScale(sh.archetype);
             float dmgVis = clamp(1.0f - sh.hull / std::max(1.0f, sh.maxHull), 0.0f, 1.0f);
-            drawPbrBundle(meshes.getShipMesh(sh.archetype), Mat4::trs(rel.toFloat(), sh.rot, {1, 1, 1}),
-                          mfds, sh.radiatorGlow, 0.0f, sh.softDead ? 1.0f : 0.35f, {0, 0, 0}, dmgVis, 0.15f);
+            Vec3 stunGlow = (sh.ewStunTimer > 0.0f) ? Vec3{0.25f, 0.82f, 1.0f} : Vec3{0, 0, 0};
+            drawPbrBundle(meshes.getShipMesh(sh.archetype), Mat4::trs(rel.toFloat(), sh.rot, {sc, sc, sc}),
+                          mfds, sh.radiatorGlow, 0.0f, sh.softDead ? 1.0f : 0.35f, stunGlow, dmgVis, 0.15f);
         }
         if (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) {
-            drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(shipRel, player.shipRot, {1, 1, 1}),
+            drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(shipRel, player.shipRot, {pScale, pScale, pScale}),
                           mfds, player.pgrid.radiatorGlow, 0.0f, 0.35f, {0, 0, 0}, player.hullDamageVisual, player.hullWeldVisual);
         }
 
@@ -259,11 +278,16 @@ public:
         Mat4 viewProj = proj * view;
         Mat4 invViewProj = invertViewProjNoTranslation(camRot, 56.0f * DEG2RADf, aspect);
 
-        // Low-angle raking lunar sunlight casting crisp dramatic shadows across craters, domes & ARV-6 rover!
+        // Biome-Driven Surface Lighting & Atmospheric Scattering (All 5 Biomes — Doc 21 §6!)
+        const BiomeEnv bEnv = getBiomeEnv(player.surface.activeBiome);
         Vec3 sunDir = Vec3{0.62f, 0.34f, -0.70f}.normalized();
-        Vec3 sunColor = {4.3f, 4.0f, 3.55f};
+        Vec3 sunColor = world.activeStarColor * 4.45f;
+        if (player.surface.activeBiome == PlanetaryBiome::VolcanicSulfur) sunColor = {4.8f, 3.1f, 1.8f};
+        else if (player.surface.activeBiome == PlanetaryBiome::CryoIceGeyser) sunColor = {3.6f, 4.3f, 4.9f};
+        else if (player.surface.activeBiome == PlanetaryBiome::HighlandBio) sunColor = {4.5f, 4.4f, 4.1f};
+        else if (player.surface.activeBiome == PlanetaryBiome::IrradiatedHulk) sunColor = {4.2f, 2.8f, 2.2f};
         Vec3 planetDir = Vec3{-0.35f, 0.45f, -0.82f}.normalized();
-        Vec3 planetCol = {0.42f, 0.34f, 0.24f}; // Warm bounce from looming ringed gas giant!
+        Vec3 planetCol = bEnv.hazeColor * 1.45f;
 
         Vec3 focusRel = player.surface.roverPos - camF;
         Mat4 lightSpace = Mat4::ortho(-120.0f, 120.0f, -120.0f, 120.0f, 1.0f, 520.0f) *
@@ -279,7 +303,7 @@ public:
             {-1.72f, 0.82f,  2.35f}, { 1.72f, 0.82f,  2.35f}
         };
 
-        // PASS 1: SOLAR SHADOW MAP (Terrain, Shackleton-4 Outpost, Mass-Driver, ARV-6 Rover, Landed Calypso!)
+        // PASS 1: SOLAR SHADOW MAP
         beginShadowPass(lightSpace);
         Mat4 mSurfOrigin = Mat4::translate(-camF);
         drawBundleShadow(meshes.vesperaTerrain, mSurfOrigin);
@@ -296,20 +320,23 @@ public:
         // PASS 2: MAIN HDR PBR SCENE
         gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
         glViewport(0, 0, width, height);
-        glClearColor(0, 0, 0, 1);
+        glClearColor(bEnv.skyZenithColor.x, bEnv.skyZenithColor.y, bEnv.skyZenithColor.z, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-        drawSkybox(invViewProj, sunDir, sunColor, timeSec);
+        if (player.surface.activeBiome == PlanetaryBiome::AirlessRegolith ||
+            player.surface.activeBiome == PlanetaryBiome::IrradiatedHulk) {
+            drawSkybox(invViewProj, sunDir, sunColor, timeSec);
+        }
 
-        // Colossal Banded Ringed Gas Giant looming dramatically over the crater horizon (matching Concept Art 05!)
+        // Colossal Banded Ringed Gas Giant looming dramatically over the horizon!
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_CULL_FACE);
         Vec3 giantCenter = Vec3{4200.0f, 16800.0f, -44000.0f};
         Vec3 giantTilt = Vec3{-0.22f, 0.94f, 0.25f}.normalized();
-        drawPlanetBody(3, giantCenter, 12800.0f, 0.65f + timeSec * 0.002f, true, giantTilt, 1.32f, 2.22f, viewProj, sunDir, sunColor, timeSec);
+        int skyBodyType = (player.surface.activeBiome == PlanetaryBiome::CryoIceGeyser) ? 4 : 3;
+        drawPlanetBody(skyBodyType, giantCenter, 12800.0f, 0.65f + timeSec * 0.002f, true, giantTilt, 1.32f, 2.22f, viewProj, sunDir, sunColor, timeSec);
         drawPlanetRing(giantCenter, 12800.0f, giantTilt, 1.32f, 2.22f, {0.86f, 0.76f, 0.58f}, viewProj, sunDir, sunColor);
 
-        // Local surface lights: ARV-6 dual headlights, Shackleton-4 floodlight mast, Mass-Driver launch flash!
         std::vector<PointLightData> lights;
         if (player.surface.headlightsOn) {
             lights.push_back({roverRel + rRot.rotate({0, 1.6f, -4.6f}), {9.0f, 8.2f, 6.6f}, 42.0f});
@@ -319,16 +346,19 @@ public:
             lights.push_back({player.surface.podPos - camF, {12.0f, 26.0f, 42.0f}, 140.0f});
         }
 
-        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, 0.42f);
+        float hazeAmount = (player.surface.activeBiome == PlanetaryBiome::VolcanicSulfur) ? 0.85f
+                         : ((player.surface.activeBiome == PlanetaryBiome::CryoIceGeyser) ? 0.65f
+                         : ((player.surface.activeBiome == PlanetaryBiome::HighlandBio) ? 0.55f : 0.42f));
+        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, hazeAmount);
 
-        // Vespera-II Lunar Crater Terrain & Boulders
+        // Multi-Biome Terrain & Outpost
         drawPbrBundle(meshes.vesperaTerrain, mSurfOrigin, mfds, 0.0f, 0.0f, 0.3f);
-        // Shackleton-4 Geodesic Outpost, Cryo Tanks, Solar Arrays & 3km Mass-Driver Launcher
         drawPbrBundle(meshes.shackleton4Outpost, mSurfOrigin, mfds, 0.0f, 0.0f, 0.25f);
 
-        // Landed Player Ship sitting on Shackleton-4 Pad Apron (18, -12)!
+        // Landed Player Ship sitting on Pad Apron (18, -12)
         Vec3 padPos{18.0f, SurfaceState::sampleHeight(18.0f, -12.0f) + 3.2f, -12.0f};
-        drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(padPos - camF, Quat::fromEuler(0, 0.9f, 0), {0.72f, 0.72f, 0.72f}),
+        float pSc = std::min(1.0f, meshes.getShipVisualScale(player.shipType) * 0.72f);
+        drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(padPos - camF, Quat::fromEuler(0, 0.9f, 0), {pSc, pSc, pSc}),
                       mfds, 0.18f, 0.0f, 0.35f, {0, 0, 0}, player.hullDamageVisual, player.hullWeldVisual);
 
         // 2 Foreground EVA Engineers servicing the solar arrays (matching Concept Art 05!)

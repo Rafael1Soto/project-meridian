@@ -33,7 +33,7 @@ public:
 
     void render(Canvas2D& ui, const World& world, const PlayerState& player,
                 int screenW, int screenH, float timeSec) {
-        if (player.mapOpen) return;
+        if (player.mainMenuOpen || player.mapOpen || player.loadout.mSlateOpen) return;
 
         float W = static_cast<float>(screenW);
         float H = static_cast<float>(screenH);
@@ -58,20 +58,17 @@ public:
         if (player.mode == PlayerMode::ZeroGEVA) {
             drawEvaHelmetVisorFrame(ui, W, H, player, world, camWorld, camRot, fovDeg, timeSec);
         } else if (player.mode == PlayerMode::CockpitFlight || player.mode == PlayerMode::ExternalOrbit) {
-            // 3D-Projected Station & Ship Tactical Brackets (Collimated Glass HUD)
             drawWorldBrackets(ui, world, player, camWorld, camRot, fovDeg, W, H);
 
-            // Minimal Center Collimated Flight Boresight & Velocity Vector
             Vec2 ctr{W * 0.5f, H * 0.5f};
             if (player.mode == PlayerMode::CockpitFlight) {
-                ctr.y = H * 0.43f; // Centered inside upper canopy viewport above the 5 MFDs!
+                ctr.y = H * 0.43f;
             }
             ui.line({ctr.x - 18, ctr.y}, {ctr.x - 6, ctr.y}, 1.8f, amber);
             ui.line({ctr.x + 6, ctr.y}, {ctr.x + 18, ctr.y}, 1.8f, amber);
             ui.line({ctr.x, ctr.y - 14}, {ctr.x, ctr.y - 5}, 1.8f, amber);
             ui.strokeCircle(ctr, 3.5f, 12, 1.5f, amberBright);
 
-            // Prograde velocity indicator dot
             double speed = player.shipVel.length();
             if (speed > 1.5) {
                 Vec2 proScreen;
@@ -84,20 +81,30 @@ public:
                 }
             }
 
-            // Compact Top-Left Flight Telemetry Pill (Polarized Smoked Backing — Doc 07 §1)
+            // Compact Top-Left Flight Telemetry Pill (System, Ship, Credits, EW & CrimeStat!)
             const auto& sp = getShipSpec(player.shipType);
+            const auto& sdef = getStarSystem(world.galaxy.activeSystemId);
             const auto& z = world.zones[clamp(world.playerActiveZone - 1, 0, (int)world.zones.size() - 1)];
-            ui.fillRect(18, 16, 360, 74, smokeBg);
-            ui.strokeRect(18, 16, 360, 74, 1.4f, amberDim);
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "%s %s // %s (%s)", sp.code, sp.name, z.name.c_str(), z.code.c_str());
-            ui.text(28, 25, buf, 1.55f, amberBright);
-            std::snprintf(buf, sizeof(buf), "VEL: %.0f M/S  |  IFCS: %s  |  SETA: %.0fX",
-                          speed, player.ifcsCoupled ? "COUPLED" : "NEWTONIAN", world.setaMultiplier);
-            ui.text(28, 46, buf, 1.4f, player.ifcsCoupled ? cyan : amber);
-            std::snprintf(buf, sizeof(buf), "CREDITS: %d MC  |  CARGO: %d/%d SCU",
-                          world.playerCredits, world.totalPlayerCargoSCU(), sp.cargoSCU);
-            ui.text(28, 66, buf, 1.4f, green);
+            ui.fillRect(18, 16, 425, 92, smokeBg);
+            ui.strokeRect(18, 16, 425, 92, 1.4f, amberDim);
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "%s %s // %s %s (%s)", sp.code, sp.name, sdef.code, sdef.name, z.code.c_str());
+            ui.text(28, 24, buf, 1.45f, amberBright);
+            std::snprintf(buf, sizeof(buf), "VEL: %.0f M/S | IFCS: %s | SETA: %.0fX | %s",
+                          speed, player.ifcsCoupled ? "COUPLED" : "NEWTONIAN", world.setaMultiplier, sdef.spectral);
+            ui.text(28, 45, buf, 1.3f, player.ifcsCoupled ? cyan : amber);
+            std::snprintf(buf, sizeof(buf), "CREDITS: %lld MC | CARGO: %d/%d SCU | CS-%d",
+                          (long long)world.playerCredits, world.totalPlayerCargoSCU(), sp.cargoSCU, world.law.crimeStatTier);
+            ui.text(28, 65, buf, 1.3f, world.law.crimeStatTier > 0 ? crimson : green);
+
+            // Live EW / Contamination Status Line
+            std::string ewLine = "EW: PASSIVE  |  [P] PING  [J] SEVER  [G] EDDY  [X] DECOY  [I] M-SLATE";
+            Vec4 ewCol = amberDim;
+            if (player.ew.hasUnscrubbedKestrelCore) { ewLine = "ALERT: KESTREL CORE CONTAMINATION! SANITIZE AT MOD-18 [I]"; ewCol = crimson; }
+            else if (player.ew.synapseSeverActive > 0.0f) { ewLine = "EW: KESTREL SYNAPSE MESH SEVERED!"; ewCol = green; }
+            else if (player.ew.decoyActiveTimer > 0.0f) { ewLine = "COUNTERMEASURES: CHAFF/FLARE DECOY ACTIVE!"; ewCol = amberBright; }
+            else if (player.ew.activePingRunning) { ewLine = "EW: ACTIVE RADAR PING BROADCASTING (+48 EM)"; ewCol = cyan; }
+            ui.text(28, 84, ewLine, 1.05f, ewCol);
 
             // Top-Right Active Contract Card
             for (const auto& m : world.missions) {
@@ -177,17 +184,23 @@ public:
                 }
             }
         } else if (player.mode == PlayerMode::SurfaceRover) {
-            // Vespera-II Shackleton-4 Surface & ARV-6 Pathfinder Rover Telemetry HUD
-            ui.fillRect(18, 16, 420, 76, smokeBg);
-            ui.strokeRect(18, 16, 420, 76, 1.4f, amberDim);
-            ui.text(28, 25, "ARV-6 PATHFINDER // VESPERA-II (SHACKLETON-4)", 1.5f, amberBright);
-            char rbuf[128];
-            std::snprintf(rbuf, sizeof(rbuf), "SPEED: %4.1f KM/H  |  GRAV: 0.28 G  |  TEMP: -118 C",
-                          std::fabs(player.surface.roverSpeed) * 3.6f);
-            ui.text(28, 46, rbuf, 1.35f, cyan);
-            std::snprintf(rbuf, sizeof(rbuf), "MASS-DRIVER: %s  |  CREDITS: %d MC",
-                          player.surface.podLaunching ? "LAUNCHING 16-SCU POD!" : "CHARGING COILS", world.playerCredits);
-            ui.text(28, 66, rbuf, 1.35f, player.surface.podLaunching ? amberBright : green);
+            // Multi-Biome Planetary Surface & ARV-6 Pathfinder Rover Telemetry HUD
+            const BiomeEnv bEnv = getBiomeEnv(player.surface.activeBiome);
+            ui.fillRect(18, 16, 470, 96, smokeBg);
+            ui.strokeRect(18, 16, 470, 96, 1.4f, amberDim);
+            ui.text(28, 24, "ARV-6 PATHFINDER // " + player.surface.planetLabel, 1.38f, amberBright);
+            char rbuf[160];
+            std::snprintf(rbuf, sizeof(rbuf), "SPD: %4.1f KM/H | GRAV: %.2f G | TEMP: %+.0f C | RAD: %.0f mSv",
+                          std::fabs(player.surface.roverSpeed) * 3.6f, bEnv.gravityG, bEnv.surfaceTempC, bEnv.radiationMSv);
+            ui.text(28, 46, rbuf, 1.25f, cyan);
+            std::snprintf(rbuf, sizeof(rbuf), "MASS-DRIVER: %s  |  CREDITS: %lld MC",
+                          player.surface.podLaunching ? "LAUNCHING 16-SCU POD!" : "CHARGING COILS", (long long)world.playerCredits);
+            ui.text(28, 66, rbuf, 1.25f, player.surface.podLaunching ? amberBright : green);
+            if (!player.surface.hazardWarning.empty()) {
+                ui.text(28, 86, player.surface.hazardWarning + " | SUIT: " + player.loadout.currentArmor().name, 1.05f, crimson);
+            } else {
+                ui.text(28, 86, std::string("SUIT: ") + player.loadout.currentArmor().name + " [NOMINAL] | [I] M-SLATE", 1.05f, green);
+            }
 
             if (!player.contextPrompt.empty()) {
                 float pw = ui.textWidth(player.contextPrompt, 1.45f) + 32.0f;
@@ -196,19 +209,18 @@ public:
                 ui.textCentered(W * 0.5f, H - 45, player.contextPrompt, 1.45f, amberBright);
             }
         } else if (player.mode == PlayerMode::StationConcourse) {
-            // Walkable Port Vesper Concourse, Drydock Viewing Gallery & The Burnout Crew Roster HUD
             Vec2 ctr{W * 0.5f, H * 0.5f};
             ui.fillCircle(ctr, 2.4f, 10, {1.0f, 0.88f, 0.62f, 0.75f});
 
-            ui.fillRect(18, 16, 415, 62, smokeBg);
-            ui.strokeRect(18, 16, 415, 62, 1.4f, amberDim);
-            ui.text(28, 25, "PORT VESPER // CONCOURSE SPINE ALPHA (1.01 BAR)", 1.45f, amberBright);
-            char cbuf[128];
-            std::snprintf(cbuf, sizeof(cbuf), "HIRED CREW: %d / 4  |  CREDITS: %d MC  |  [U] BOARD SHIP",
-                          player.concourse.hiredCount(), world.playerCredits);
-            ui.text(28, 48, cbuf, 1.35f, green);
+            const auto& sdef = getStarSystem(world.galaxy.activeSystemId);
+            ui.fillRect(18, 16, 445, 62, smokeBg);
+            ui.strokeRect(18, 16, 445, 62, 1.4f, amberDim);
+            ui.text(28, 25, std::string(sdef.primaryHub) + " // CONCOURSE SPINE (1.01 BAR)", 1.38f, amberBright);
+            char cbuf[160];
+            std::snprintf(cbuf, sizeof(cbuf), "HIRED CREW: %d / 4  |  CREDITS: %lld MC  |  [U] BOARD SHIP",
+                          player.concourse.hiredCount(), (long long)world.playerCredits);
+            ui.text(28, 48, cbuf, 1.28f, green);
 
-            // Top-Right "The Burnout" Crew Hiring Board (live 0-5 Star NPC Specialists!)
             ui.fillRect(W - 392, 16, 374, 152, smokeBg);
             ui.strokeRect(W - 392, 16, 374, 152, 1.4f, amber);
             ui.text(W - 380, 25, "THE BURNOUT // CREW HIRING ROSTER", 1.45f, amberBright);
@@ -230,34 +242,29 @@ public:
             }
         }
 
-        // Optional Full Controls Overlay [F1]
+        // Complete Command Reference Overlay [F1]
         if (player.helpOpen) {
-            float bx = W * 0.5f - 320, by = H * 0.5f - 230;
-            ui.fillRect(bx, by, 640, 460, {0.03f, 0.04f, 0.06f, 0.94f});
-            ui.strokeRect(bx, by, 640, 460, 2.0f, amber);
-            ui.textCentered(W * 0.5f, by + 18, "PROJECT MERIDIAN // COMMAND REFERENCE [F1]", 2.0f, amberBright);
+            float bx = W * 0.5f - 340, by = H * 0.5f - 255;
+            ui.fillRect(bx, by, 680, 510, {0.03f, 0.04f, 0.06f, 0.95f});
+            ui.strokeRect(bx, by, 680, 510, 2.0f, amber);
+            ui.textCentered(W * 0.5f, by + 16, "PROJECT MERIDIAN COMPLETE // COMMAND REFERENCE [F1]", 1.85f, amberBright);
             const char* lines[] = {
                 "WASD + SPACE/CTRL : 6-DOF THRUST / WALK / ROVER / ZERO-G EVA",
-                "Q / E             : ROLL SHIP OR EVA SUIT",
-                "MOUSE             : STEER SHIP / FREELOOK / ORBIT / AIM",
-                "LEFT CLICK [LMB]  : AUTOCANNON / 120MM RAILGUN / EVA WELDER",
-                "RIGHT CLICK [RMB] : SEISMIC MINING LASER (CORE-CRACK ASTEROIDS)",
-                "C                 : TOGGLE IFCS COUPLED / PURE NEWTONIAN",
-                "T                 : CYCLE TARGET LOCK (HOSTILES & FLEET)",
-                "R                 : TOGGLE RADIATOR LOUVERS (SILENT RUNNING)",
-                "Y                 : STAND UP -> WALKABLE P-GRID CORRIDOR",
-                "U                 : DISEMBARK INTO PORT VESPER CONCOURSE / CREW",
-                "L                 : LAND ON VESPERA-II (SHACKLETON-4 ARV-6 ROVER)",
-                "F                 : INTERACT (BREAKERS / AIRLOCK / HIRE CREW / DRONE)",
-                "V                 : TOGGLE COCKPIT / ORBIT / ROVER CAM",
-                "M                 : X4 2.5D HEX-SECTOR MAP, TRADE & FLEET ORDERS",
-                "B                 : DOCK / UNDOCK AT NEARBY ORBITAL STATION",
-                "G                 : TOGGLE DECK GRAV-PLATING (1.0G / 0.0G)",
+                "Q / E + MOUSE     : ROLL / STEER / FREELOOK / ORBIT / AIM",
+                "LMB / RMB         : WEAPONS (OR EVA WEAPON/WELDER) / MINING LASER",
+                "M                 : 2.5D HEX MAP + 36-SYSTEM GALAXY ATLAS + EMPIRE",
+                "I                 : M-SLATE (19 ARMORS, 8 WEAPONS, MOD-18, 6 ARCS)",
+                "C / R             : IFCS COUPLED-NEWTONIAN / SILENT RUNNING LOUVERS",
+                "P / J / X / G     : RADAR PING / SYNAPSE SEVER / DECOY / EDDY PROBE",
+                "Y / U / L         : SHIP CORRIDOR / STATION CONCOURSE / PLANET ROVER",
+                "F / B / V / T     : INTERACT / DOCK-UNDOCK / CAMERA / CYCLE TARGET",
+                "1 - 6             : FLIP PHYSICAL P-GRID CIRCUIT BREAKERS",
                 "[ / ]             : SETA TIME COMPRESSION (1X - 10X)",
+                "F5 / F9 / ESC     : QUICK-SAVE / QUICK-LOAD / 8-START CHARTER MENU",
                 "F12               : SAVE 1080P PNG SCREENSHOT"
             };
-            for (int i = 0; i < 18; ++i) {
-                ui.text(bx + 24, by + 56 + i * 21, lines[i], 1.35f, i % 2 == 0 ? amberBright : cyan);
+            for (int i = 0; i < 13; ++i) {
+                ui.text(bx + 24, by + 54 + i * 32, lines[i], 1.32f, i % 2 == 0 ? amberBright : cyan);
             }
         }
 

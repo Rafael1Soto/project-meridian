@@ -4,9 +4,12 @@
 #include "graphics/gl_loader.hpp"
 #include "graphics/renderer.hpp"
 #include "sim/player.hpp"
+#include "sim/save_load.hpp"
 #include "sim/world.hpp"
 #include "ui/cockpit_mfd.hpp"
 #include "ui/eva_hud.hpp"
+#include "ui/main_menu.hpp"
+#include "ui/mslate_ui.hpp"
 #include "ui/tactical_map.hpp"
 
 #include <SDL2/SDL.h>
@@ -21,6 +24,7 @@ using namespace meridian;
 static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& renderer,
                                  Canvas2D& ui2d, CockpitMfdRenderer& mfds,
                                  HudRenderer& hud, TacticalMapUI& tacMap,
+                                 MainMenuUI& mainMenu, MSlateUI& mSlate,
                                  World& world, PlayerState& player) {
     std::filesystem::create_directories(outDir);
 
@@ -30,6 +34,8 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
         renderer.renderWorld(world, player, mfds, tSec);
         hud.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         tacMap.render(ui2d, world, player, renderer.width, renderer.height, tSec);
+        mSlate.render(ui2d, world, player, renderer.width, renderer.height);
+        mainMenu.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         glFinish();
         std::string fullPath = outDir + "/" + filename;
         if (renderer.saveScreenshotPNG(fullPath)) {
@@ -39,10 +45,13 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
         }
     };
 
-    // Shot 1: 5-Panel Cockpit approaching Port Vesper & Vespera-II (Matching UI_Concept_02!)
+    // Shot 1: 5-Panel Cockpit approaching Port Vesper & Vespera-II
+    player.mainMenuOpen = false;
     player.mapOpen = false;
+    player.loadout.mSlateOpen = false;
     player.mode = PlayerMode::CockpitFlight;
     player.shipType = ShipArchetype::Calypso;
+    world.hydrateSystem(14);
     world.playerActiveZone = 2;
     player.shipPos = {18.0, 48.0, -245.0};
     player.shipRot = Quat::lookRotation((world.stations[0].pos + Vec3d{0, -65.0, 0} - player.shipPos).normalized().toFloat(), {0, 1, 0});
@@ -54,7 +63,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     world.selectedTargetShipId = 2;
     capture("01_cockpit_port_vesper.png", 12.4f);
 
-    // Shot 2: Hero 3/4 Bow View of Corvette + Industrial Freighter + Asteroids + Brimstone Ringed Gas Giant (Concept 01!)
+    // Shot 2: Hero 3/4 Bow View of ALO-62 Broadsword Corvette over Brimstone's Rings
     player.mode = PlayerMode::ExternalOrbit;
     player.shipType = ShipArchetype::Broadsword;
     world.playerActiveZone = 4;
@@ -63,11 +72,9 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.shipRot = Quat::fromEuler(0.06f, 0.85f, -0.10f);
     player.thrustFactor = 0.72f;
     player.pgrid.radiatorGlow = 0.42f;
-    // 3/4 forward-starboard hero angle showing sleek tapered nose, turret, UDC-4 collar, and gleaming gold Kapton spheres!
     player.orbitYaw = -2.28f;
     player.orbitPitch = 0.28f;
     player.orbitDist = 39.0f;
-    // Frame KHW-54 Boreas freighter & asteroids behind toward Brimstone's banded gas giant disk
     if (!world.ships.empty()) {
         world.ships[0].pos = player.shipPos + Vec3d{62.0, 28.0, -102.0};
         world.ships[0].rot = Quat::fromEuler(0.04f, 0.55f, 0.04f);
@@ -82,7 +89,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     }
     capture("02_exterior_hero_corvette.png", 24.8f);
 
-    // Shot 3: Walkable 1:1 Quilted-Nomex P-Grid Engineering Corridor looking toward Flight Deck! (Matching 02_Concept_PGrid!)
+    // Shot 3: Walkable 1:1 Quilted-Nomex P-Grid Engineering Corridor
     player.mode = PlayerMode::WalkInterior;
     world.playerActiveZone = 2;
     player.shipPos = {18.0, 48.0, -245.0};
@@ -94,7 +101,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.contextPrompt = "[F] TOGGLE SILENT-RUNNING LOUVERS  |  [1-6] FLIP P-GRID BREAKERS";
     capture("03_walkable_pgrid_corridor.png", 31.2f);
 
-    // Shot 4: Zero-G EVA Helmet Visor HUD over Vespera-II's cratered horizon & ship UDC-4 Collar! (Matching UI_Concept_01!)
+    // Shot 4: Zero-G EVA Helmet Visor HUD over Vespera-II & UDC-4 Collar
     player.mode = PlayerMode::ZeroGEVA;
     world.playerActiveZone = 2;
     player.shipType = ShipArchetype::Calypso;
@@ -106,7 +113,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.contextPrompt = "[F] RE-ENTER UDC-4 AIRLOCK  |  [LMB] ARC-SEALANT HULL WELDER";
     capture("04_eva_helmet_visor.png", 44.0f);
 
-    // Shot 5: Approaching the colossal 14km Cinder-Gate Stabilizer Ring & Ringed Shepherd Moon! (Matching 03_Concept_Cinder_Gate!)
+    // Shot 5: 14km Cinder-Gate Stabilizer Ring
     player.mode = PlayerMode::ExternalOrbit;
     world.playerActiveZone = 6;
     player.shipType = ShipArchetype::Calypso;
@@ -119,22 +126,23 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.thrustFactor = 0.55f;
     capture("05_cinder_gate_stabilizer.png", 58.6f);
 
-    // Shot 6: X4-Style 2.5D Hex-Sector Tactical Command Map & Fleet Order Queue! (Matching UI_Concept_06_v2!)
+    // Shot 6: Local 2.5D Hex-Sector Tactical Command Map
     player.mode = PlayerMode::CockpitFlight;
     player.mapOpen = true;
+    tacMap.galaxyMapMode = false;
     world.playerActiveZone = 2;
     world.selectedMapZoneId = 3;
     world.selectedFleetShipId = 1;
     tacMap.rightPanelTab = 0;
     capture("06_tactical_hex_map.png", 64.0f);
 
-    // Shot 7: Vespera-II Shackleton-4 Surface Outpost, 3km Mass-Driver Launch & Playable ARV-6 Rover! (Concept Art 05!)
+    // Shot 7: Vespera-II Shackleton-4 Surface Outpost, 3km Mass-Driver & ARV-6 Rover
     player.mapOpen = false;
     player.mode = PlayerMode::SurfaceRover;
-    player.surface.init();
+    player.surface.init(PlanetaryBiome::AirlessRegolith, "VESPERA-II (SHACKLETON-4)");
     player.surface.roverPos = {-16.0f, SurfaceState::sampleHeight(-16.0f, 22.0f), 22.0f};
-    player.surface.roverYaw = 1.65f;     // Heroic 3/4 front-quarter stance displaying faceted cabin & headlights!
-    player.surface.camYawOffset = -2.18f; // Looking past rover toward Shackleton-4 domes, Mass-Driver & ringed gas giant!
+    player.surface.roverYaw = 1.65f;
+    player.surface.camYawOffset = -2.18f;
     player.surface.camPitch = 0.12f;
     player.surface.chaseCamera = true;
     player.surface.massDriverCycle = 6.9f;
@@ -143,7 +151,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.contextPrompt = player.surface.contextPrompt;
     capture("07_shackleton4_arv6_rover.png", 72.5f);
 
-    // Shot 8: Walkable Port Vesper Concourse, Drydock Berth 01 Gallery, Mag-Lev Tram, Hydroponics & The Burnout! (Concept Art 12!)
+    // Shot 8: Walkable Port Vesper Concourse, Drydock Gallery, Mag-Lev Tram & The Burnout
     player.mapOpen = false;
     player.mode = PlayerMode::StationConcourse;
     player.shipType = ShipArchetype::Calypso;
@@ -152,9 +160,67 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.concourse.walkYaw = 0.08f;
     player.concourse.walkPitch = -0.04f;
     player.concourse.tramZ = -1.5f;
-    player.concourse.crew[0].hired = true; // Showcase K. Vance hired on active roster!
+    player.concourse.crew[0].hired = true;
     player.contextPrompt = "DRYDOCK VIEWING GALLERY — BERTH 01  |  WALK EAST TO THE BURNOUT TO HIRE CREW";
     capture("08_port_vesper_concourse.png", 84.0f);
+
+    // Shot 9: Interactive Title Screen & All 8 World-Shaping Sandbox Game Starts over live 3D Cinder Reach!
+    player.mode = PlayerMode::ExternalOrbit;
+    player.shipType = ShipArchetype::Broadsword;
+    world.hydrateSystem(14);
+    player.shipPos = {18.0, 48.0, -245.0};
+    player.shipRot = Quat::fromEuler(0.05f, -0.45f, -0.04f);
+    player.orbitYaw = -2.2f;
+    player.orbitPitch = 0.22f;
+    player.orbitDist = 42.0f;
+    player.mainMenuOpen = true;
+    mainMenu.selectedStartIdx = 0;
+    capture("09_main_menu_8_starts.png", 92.0f);
+
+    // Shot 10: Complete 36-System Galactic Star-Chart & 15-Module Empire Station Builder!
+    player.mainMenuOpen = false;
+    player.mapOpen = true;
+    tacMap.galaxyMapMode = true;
+    tacMap.rightPanelTab = 3; // EMPIRE STATION BUILDER
+    world.playerCredits = 950000;
+    world.galaxy.selectedGalaxySysId = 18; // Meridian Drift (Prime Player-Claimable Sector)
+    capture("10_galactic_atlas_36_systems.png", 98.0f);
+
+    // Shot 11: M-Slate Wrist Terminal — MOD-18 Deterministic Ship Modding Bench & Kestrel Core Sanitization!
+    player.mapOpen = false;
+    player.loadout.mSlateOpen = true;
+    player.loadout.mSlateTab = 1; // MOD-18 BENCH
+    world.playerCargo[static_cast<int>(CommodityId::KestrelCoreUnscrubbed)] = 2;
+    world.playerCargo[static_cast<int>(CommodityId::ModSupercondSpools)] = 3;
+    world.playerCargo[static_cast<int>(CommodityId::ModHeliosFoil)] = 3;
+    world.playerCargo[static_cast<int>(CommodityId::ModKestrelAlloy)] = 3;
+    world.empire.installedRefits[2] = true;
+    world.empire.installedRefits[6] = true;
+    capture("11_mslate_mod18_bench.png", 104.0f);
+
+    // Shot 12: Kestrel Deadzone (S-36 Omega-Core) — ALO-380 Vanguard XL Siege Destroyer vs K-09 Monolith & KH-1 Hive!
+    player.loadout.mSlateOpen = false;
+    player.mode = PlayerMode::ExternalOrbit;
+    world.hydrateSystem(36); // S-36 Omega-Core!
+    player.switchShip(ShipArchetype::Vanguard, &world.empire);
+    player.shipPos = {-90.0, 28.0, -340.0};
+    player.shipRot = Quat::fromEuler(0.05f, 0.35f, -0.08f);
+    player.orbitYaw = -2.35f;
+    player.orbitPitch = 0.24f;
+    player.orbitDist = 175.0f;
+    player.pgrid.radiatorGlow = 0.62f;
+    // Frame the colossal glowing red KH-1 Kestrel Hive & K-09 Monolith right in the forward battle vista!
+    if (!world.stations.empty()) {
+        world.stations[0].pos = player.shipPos + Vec3d{-380.0, 120.0, -760.0};
+        world.stations[0].rot = Quat::fromEuler(0.32f, 0.55f, 0.22f);
+    }
+    for (auto& sh : world.ships) {
+        if (sh.archetype == ShipArchetype::Monolith) {
+            sh.pos = player.shipPos + Vec3d{145.0, 70.0, -420.0};
+            sh.rot = Quat::fromEuler(0.08f, -2.55f, 0.12f);
+        }
+    }
+    capture("12_deadzone_capital_battle.png", 118.0f);
 }
 
 int main(int argc, char** argv) {
@@ -186,7 +252,7 @@ int main(int argc, char** argv) {
 
     Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (showcaseDir.empty() ? SDL_WINDOW_SHOWN : SDL_WINDOW_HIDDEN);
     SDL_Window* window = SDL_CreateWindow(
-        "PROJECT MERIDIAN — Cinder Reach (S-14) [Pure C++20 PBR Engine]",
+        "PROJECT MERIDIAN — Complete Edition (36 Systems | 38 Ships | Pure C++20)",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, winW, winH, flags
     );
     if (!window) {
@@ -212,19 +278,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "==============================================================\n";
-    std::cout << "  PROJECT MERIDIAN — Pure C++20 NASA-Punk Space Simulation\n";
+    std::cout << "====================================================================\n";
+    std::cout << "  PROJECT MERIDIAN — Complete Pure C++20 NASA-Punk Space Simulation\n";
+    std::cout << "  36 Star Systems | 38 Ships (XS-XXL) | 5 Biomes | 6 Plotlines\n";
     std::cout << "  GPU: " << reinterpret_cast<const char*>(glGetString(GL_RENDERER)) << "\n";
     std::cout << "  GL:  " << reinterpret_cast<const char*>(glGetString(GL_VERSION)) << "\n";
-    std::cout << "==============================================================\n";
+    std::cout << "====================================================================\n";
 
     World world;
-    world.initCinderReach();
+    world.initNewCampaign(GameStartId::IndependentSpacer, 1.0f);
 
     PlayerState player;
     player.initSubsystems();
+    player.mode = PlayerMode::ExternalOrbit;
+    player.shipType = ShipArchetype::Broadsword;
     player.shipPos = {18.0, 48.0, -245.0};
     player.shipRot = Quat::lookRotation((world.stations[0].pos - player.shipPos).normalized().toFloat(), {0, 1, 0});
+    player.mainMenuOpen = true;
 
     MeridianRenderer renderer;
     renderer.init(winW, winH);
@@ -237,10 +307,12 @@ int main(int argc, char** argv) {
 
     HudRenderer hud;
     TacticalMapUI tacMap;
+    MainMenuUI mainMenu;
+    MSlateUI mSlate;
 
-    // Headless 1080p showcase verification mode (all 8 canonical scenes!)
+    // Headless 1080p full-game showcase verification mode (12 frames!)
     if (!showcaseDir.empty()) {
-        renderShowcaseFrames(showcaseDir, renderer, ui2d, mfds, hud, tacMap, world, player);
+        renderShowcaseFrames(showcaseDir, renderer, ui2d, mfds, hud, tacMap, mainMenu, mSlate, world, player);
         SDL_GL_DeleteContext(glCtx);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -251,11 +323,17 @@ int main(int argc, char** argv) {
     audio.init();
 
     bool running = true;
-    bool mouseCaptured = true;
-    SDL_SetRelativeMouseMode(SDL_TRUE);
+    bool mouseCaptured = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
     Uint64 prevCounter = SDL_GetPerformanceCounter();
     double freq = static_cast<double>(SDL_GetPerformanceFrequency());
     int shotCounter = 1;
+
+    auto syncMouseCapture = [&]() {
+        bool needCursor = player.anyOverlayOpen();
+        mouseCaptured = !needCursor;
+        SDL_SetRelativeMouseMode(mouseCaptured ? SDL_TRUE : SDL_FALSE);
+    };
 
     while (running) {
         Uint64 now = SDL_GetPerformanceCounter();
@@ -269,21 +347,27 @@ int main(int argc, char** argv) {
                 running = false;
             } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                 renderer.resize(ev.window.data1, ev.window.data2);
-            } else if (ev.type == SDL_MOUSEMOTION && mouseCaptured && !player.mapOpen) {
+            } else if (ev.type == SDL_MOUSEMOTION && mouseCaptured && !player.anyOverlayOpen()) {
                 input.mouseDX += static_cast<float>(ev.motion.xrel);
                 input.mouseDY += static_cast<float>(ev.motion.yrel);
             } else if (ev.type == SDL_MOUSEWHEEL) {
-                if (player.mode == PlayerMode::ExternalOrbit) {
-                    player.orbitDist = clamp(player.orbitDist - ev.wheel.y * 3.5f, 16.0f, 160.0f);
+                if (player.mode == PlayerMode::ExternalOrbit && !player.anyOverlayOpen()) {
+                    player.orbitDist = clamp(player.orbitDist - ev.wheel.y * 5.0f, 16.0f, 380.0f);
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
-                if (player.mapOpen) {
-                    if (tacMap.handleClick(static_cast<float>(ev.button.x), static_cast<float>(ev.button.y), world, player)) {
+                float mx = static_cast<float>(ev.button.x);
+                float my = static_cast<float>(ev.button.y);
+                if (player.mainMenuOpen) {
+                    if (mainMenu.handleClick(mx, my, world, player)) {
                         audio.triggerSwitchClick();
+                        syncMouseCapture();
                     }
-                    if (!player.mapOpen) {
-                        mouseCaptured = true;
-                        SDL_SetRelativeMouseMode(SDL_TRUE);
+                } else if (player.loadout.mSlateOpen) {
+                    if (mSlate.handleClick(mx, my, world, player)) audio.triggerSwitchClick();
+                } else if (player.mapOpen) {
+                    if (tacMap.handleClick(mx, my, world, player)) {
+                        audio.triggerSwitchClick();
+                        syncMouseCapture();
                     }
                 } else if (!mouseCaptured) {
                     mouseCaptured = true;
@@ -291,55 +375,94 @@ int main(int argc, char** argv) {
                 }
             } else if (ev.type == SDL_KEYDOWN && !ev.key.repeat) {
                 SDL_Keycode k = ev.key.keysym.sym;
-                if (k == SDLK_ESCAPE) {
-                    if (player.mapOpen) {
-                        player.mapOpen = false;
-                        mouseCaptured = true;
-                        SDL_SetRelativeMouseMode(SDL_TRUE);
-                    } else if (mouseCaptured) {
-                        mouseCaptured = false;
-                        SDL_SetRelativeMouseMode(SDL_FALSE);
-                    } else {
+                if (player.mainMenuOpen) {
+                    if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+                        player.applyGameStart(world, static_cast<GameStartId>(mainMenu.selectedStartIdx), mainMenu.kestrelMultiplier());
+                        audio.triggerSwitchClick();
+                        syncMouseCapture();
+                    } else if (k == SDLK_F9 && SaveLoadManager::hasSave(1)) {
+                        if (SaveLoadManager::loadGame(world, player, 1)) {
+                            player.mainMenuOpen = false;
+                            audio.triggerSwitchClick();
+                            syncMouseCapture();
+                        }
+                    } else if (k == SDLK_UP) {
+                        mainMenu.selectedStartIdx = (mainMenu.selectedStartIdx + 7) % 8;
+                    } else if (k == SDLK_DOWN) {
+                        mainMenu.selectedStartIdx = (mainMenu.selectedStartIdx + 1) % 8;
+                    } else if (k == SDLK_ESCAPE) {
                         running = false;
                     }
+                    continue;
+                }
+
+                if (k == SDLK_ESCAPE) {
+                    if (player.loadout.mSlateOpen) { player.loadout.mSlateOpen = false; syncMouseCapture(); }
+                    else if (player.mapOpen) { player.mapOpen = false; syncMouseCapture(); }
+                    else if (player.helpOpen) { player.helpOpen = false; syncMouseCapture(); }
+                    else { player.mainMenuOpen = true; syncMouseCapture(); }
                 } else if (k == SDLK_m) {
+                    player.loadout.mSlateOpen = false;
                     player.mapOpen = !player.mapOpen;
-                    mouseCaptured = !player.mapOpen;
-                    SDL_SetRelativeMouseMode(mouseCaptured ? SDL_TRUE : SDL_FALSE);
+                    syncMouseCapture();
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_v && !player.mapOpen) {
-                    if (player.mode == PlayerMode::SurfaceRover) {
-                        player.surface.chaseCamera = !player.surface.chaseCamera;
-                    } else {
-                        player.mode = (player.mode == PlayerMode::CockpitFlight) ? PlayerMode::ExternalOrbit : PlayerMode::CockpitFlight;
+                } else if (k == SDLK_i) {
+                    player.mapOpen = false;
+                    player.loadout.mSlateOpen = !player.loadout.mSlateOpen;
+                    syncMouseCapture();
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_F5) {
+                    if (SaveLoadManager::saveGame(world, player, 1)) {
+                        world.pushComms("MERIDIAN OS", "Quick-Saved Charter to Slot 1!", {0.34f, 0.94f, 0.58f});
+                        audio.triggerSwitchClick();
                     }
+                } else if (k == SDLK_F9) {
+                    if (SaveLoadManager::loadGame(world, player, 1)) {
+                        audio.triggerSwitchClick();
+                        syncMouseCapture();
+                    }
+                } else if (k == SDLK_v && !player.anyOverlayOpen()) {
+                    if (player.mode == PlayerMode::SurfaceRover) player.surface.chaseCamera = !player.surface.chaseCamera;
+                    else player.mode = (player.mode == PlayerMode::CockpitFlight) ? PlayerMode::ExternalOrbit : PlayerMode::CockpitFlight;
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_y && !player.mapOpen) {
+                } else if (k == SDLK_y && !player.anyOverlayOpen()) {
                     player.toggleStandUpOrSit();
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_l && !player.mapOpen) {
+                } else if (k == SDLK_l && !player.anyOverlayOpen()) {
                     player.toggleSurfaceLanding(world);
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_u && !player.mapOpen) {
+                } else if (k == SDLK_u && !player.anyOverlayOpen()) {
                     player.toggleStationConcourse(world);
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_c && !player.mapOpen) {
+                } else if (k == SDLK_p && !player.anyOverlayOpen()) {
+                    player.triggerActivePing(world);
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_j && !player.anyOverlayOpen()) {
+                    player.triggerSynapseSever(world);
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_x && !player.anyOverlayOpen()) {
+                    player.deployDecoy(world);
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_g && !player.anyOverlayOpen()) {
+                    if (player.mode == PlayerMode::WalkInterior) {
+                        player.pgrid.gravPlatingActive = !player.pgrid.gravPlatingActive;
+                        player.pgrid.breakers[4].closed = player.pgrid.gravPlatingActive;
+                        world.pushComms("DECK GRAV", player.pgrid.gravPlatingActive ? "Localized Deck Grav-Plating 1.00G ONLINE." : "Deck Grav-Plating OFFLINE (0.00G).", {0.98f, 0.68f, 0.22f});
+                    } else {
+                        player.triggerGravimetricPing(world);
+                    }
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_c && !player.anyOverlayOpen()) {
                     player.ifcsCoupled = !player.ifcsCoupled;
                     world.pushComms("IFCS FLIGHT", player.ifcsCoupled ? "Coupled IFCS velocity stabilization ENGAGED." : "Pure 6-DOF Newtonian DECOUPLED mode active.", {0.35f, 0.85f, 0.96f});
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_r && !player.mapOpen) {
+                } else if (k == SDLK_r && !player.anyOverlayOpen()) {
                     if (player.pgrid.emcon == EmconPreset::FullBurn) player.pgrid.applyPreset(EmconPreset::LowObservable);
                     else if (player.pgrid.emcon == EmconPreset::LowObservable) player.pgrid.applyPreset(EmconPreset::SilentRunning);
                     else player.pgrid.applyPreset(EmconPreset::FullBurn);
                     world.pushComms("P-GRID EMCON", player.pgrid.radiatorLouversOpen ? "Radiator louvers OPEN." : "SILENT RUNNING: Louvers sealed, dumping heat to internal sinks.", {0.98f, 0.70f, 0.20f});
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_g && !player.mapOpen) {
-                    player.pgrid.gravPlatingActive = !player.pgrid.gravPlatingActive;
-                    player.pgrid.breakers[4].closed = player.pgrid.gravPlatingActive;
-                    world.pushComms("DECK GRAV", player.pgrid.gravPlatingActive ? "Localized P-Grid Grav-Plating 1.00G ONLINE." : "Deck Grav-Plating OFFLINE (0.00G).", {0.98f, 0.68f, 0.22f});
-                    audio.triggerSwitchClick();
-                } else if (k == SDLK_t && !player.mapOpen) {
-                    // Cycle target lock
+                } else if (k == SDLK_t && !player.anyOverlayOpen()) {
                     int nextId = -1;
                     for (const auto& s : world.ships) {
                         if (!s.softDead && s.id > world.selectedTargetShipId) { nextId = s.id; break; }
@@ -347,8 +470,8 @@ int main(int argc, char** argv) {
                     if (nextId < 0 && !world.ships.empty()) nextId = world.ships[0].id;
                     world.selectedTargetShipId = nextId;
                     audio.triggerSwitchClick();
-                } else if (k == SDLK_b && !player.mapOpen) {
-                    const Station* nearSt = world.findNearestStation(player.shipPos, 720.0);
+                } else if (k == SDLK_b && !player.anyOverlayOpen()) {
+                    const Station* nearSt = world.findNearestStation(player.shipPos, 780.0);
                     if (player.dockedAtStation) {
                         player.dockedAtStation = false;
                         player.dockedStationId = -1;
@@ -359,10 +482,11 @@ int main(int argc, char** argv) {
                         player.dockedStationId = nearSt->id;
                         player.shipVel = {0, 0, 0};
                         player.hull = getShipSpec(player.shipType).maxHull;
-                        world.pushComms(nearSt->name + " ATC", "Hard-docked on UDC-4 collar. Press [M] -> MARKET to trade or SHIPYARD to switch hulls.", {0.34f, 0.92f, 0.56f});
+                        player.ew.chaffFlares = 16;
+                        world.pushComms(nearSt->name + " ATC", "Hard-docked on UDC-4 collar. Countermeasures & hull serviced! [M] Market/Shipyard/Empire | [U] Concourse.", {0.34f, 0.92f, 0.56f});
                         audio.triggerSwitchClick();
                     }
-                } else if (k == SDLK_f && !player.mapOpen) {
+                } else if (k == SDLK_f && !player.anyOverlayOpen()) {
                     input.interact = true;
                 } else if (k == SDLK_LEFTBRACKET) {
                     world.setaMultiplier = std::max(1.0f, world.setaMultiplier - 1.0f);
@@ -376,14 +500,13 @@ int main(int argc, char** argv) {
                     if (renderer.saveScreenshotPNG(path)) {
                         world.pushComms("OPTICAL CAM", std::string("Captured frame: ") + path, {0.38f, 0.88f, 0.96f});
                     }
-                } else if (k >= SDLK_1 && k <= SDLK_6 && !player.mapOpen) {
+                } else if (k >= SDLK_1 && k <= SDLK_6 && !player.anyOverlayOpen()) {
                     int idx = static_cast<int>(k - SDLK_1);
                     if (player.mode == PlayerMode::WalkInterior) {
                         player.pgrid.breakers[idx].closed = !player.pgrid.breakers[idx].closed;
                         if (idx == 4) player.pgrid.gravPlatingActive = player.pgrid.breakers[4].closed;
                         audio.triggerSwitchClick();
                     } else {
-                        // Power triangle quick presets in cockpit (1=Balanced, 2=Drive, 3=Weapons, 4=Shields)
                         if (idx == 0) player.pgrid.setPowerBias(0.34f, 0.33f, 0.33f);
                         else if (idx == 1) player.pgrid.setPowerBias(0.66f, 0.17f, 0.17f);
                         else if (idx == 2) player.pgrid.setPowerBias(0.18f, 0.64f, 0.18f);
@@ -394,9 +517,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Continuous keyboard & mouse button polling
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
-        if (!player.mapOpen) {
+        if (!player.anyOverlayOpen()) {
             if (keys[SDL_SCANCODE_W]) input.moveForward += 1.0f;
             if (keys[SDL_SCANCODE_S]) input.moveForward -= 1.0f;
             if (keys[SDL_SCANCODE_D]) input.moveRight += 1.0f;
@@ -415,11 +537,16 @@ int main(int argc, char** argv) {
         bool fired = false, rcs = false, clicked = false;
         player.update(dt, input, world, fired, rcs, clicked);
 
-        float playerDmg = 0.0f;
-        world.update(dt, player.shipPos, player.shipVel, playerDmg);
+        float playerDmg = 0.0f, evaDmg = 0.0f;
+        Vec3d activePlayerPos = (player.mode == PlayerMode::ZeroGEVA) ? player.evaPos : player.shipPos;
+        world.update(dt, activePlayerPos, player.shipVel,
+                     (player.pgrid.emcon == EmconPreset::SilentRunning),
+                     getShipSpec(player.shipType).hasFaradayHold,
+                     (player.ew.decoyActiveTimer > 0.0f),
+                     playerDmg, evaDmg);
         player.applyDamage(playerDmg);
+        player.applyEvaDamage(evaDmg);
 
-        // Update procedural Sim-Tactile audio parameters
         audio.thrustLevel.store(player.thrustFactor);
         audio.isEvaVacuum.store(player.mode == PlayerMode::ZeroGEVA ? 1 : 0);
         audio.redAlert.store(player.pgrid.emergencyRedAlert ? 1 : 0);
@@ -433,6 +560,8 @@ int main(int argc, char** argv) {
         renderer.renderWorld(world, player, mfds, tSec);
         hud.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         tacMap.render(ui2d, world, player, renderer.width, renderer.height, tSec);
+        mSlate.render(ui2d, world, player, renderer.width, renderer.height);
+        mainMenu.render(ui2d, world, player, renderer.width, renderer.height, tSec);
 
         SDL_GL_SwapWindow(window);
     }
