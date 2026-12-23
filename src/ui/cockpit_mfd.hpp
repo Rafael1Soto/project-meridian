@@ -168,9 +168,9 @@ public:
             endScreen();
         }
 
-        // ---- MFD 2 (Center Primary): 3D SPATIAL RADAR SPHERE (UI_Concept_02 centerpiece!) ----
+        // ---- MFD 2 (Center Primary): 3D SPATIAL RADAR SPHERE ----
         {
-            beginScreen(2, "3D SPATIAL RADAR // RANGE: 15 KM // CINDER REACH");
+            beginScreen(2, "3D SPATIAL RADAR // 15 KM");
             Vec2 c{W * 0.5f, 212.0f};
             float R = 142.0f;
 
@@ -230,35 +230,29 @@ public:
             const auto& sp = getShipSpec(playerArch);
             beginScreen(3, std::string("HULL STATUS // ") + sp.code + " " + sp.name);
 
-            // Top-down ship hull blueprint schematic (matching UI_Concept_02 right upper!)
-            float ox = 52.0f, oy = 185.0f;
+            // Top-down ship hull blueprint schematic (compact left half — zero text overlap!)
+            float ox = 24.0f, oy = 185.0f;
             Vec4 hullCol = (playerHull / sp.maxHull < 0.4f) ? crimson : amberBright;
-            // Nose
-            ui.line({ox, oy - 24}, {ox + 58, oy - 48}, 2.5f, hullCol);
-            ui.line({ox, oy + 24}, {ox + 58, oy + 48}, 2.5f, hullCol);
-            ui.line({ox, oy - 24}, {ox, oy + 24}, 2.5f, hullCol);
-            // Forward Flight Deck Compartment
-            ui.fillRect(ox + 60, oy - 44, 62, 88, {0.32f, 0.20f, 0.05f, 0.7f});
-            ui.strokeRect(ox + 60, oy - 44, 62, 88, 2.2f, hullCol);
-            // Mid P-Grid & Kapton Bay
-            ui.fillRect(ox + 128, oy - 54, 72, 108, {0.26f, 0.16f, 0.04f, 0.6f});
-            ui.strokeRect(ox + 128, oy - 54, 72, 108, 2.2f, amber);
-            // Aft Airlock & Reactor Room
+            ui.line({ox, oy - 22}, {ox + 48, oy - 44}, 2.5f, hullCol);
+            ui.line({ox, oy + 22}, {ox + 48, oy + 44}, 2.5f, hullCol);
+            ui.line({ox, oy - 22}, {ox, oy + 22}, 2.5f, hullCol);
+            ui.fillRect(ox + 50, oy - 40, 52, 80, {0.32f, 0.20f, 0.05f, 0.7f});
+            ui.strokeRect(ox + 50, oy - 40, 52, 80, 2.2f, hullCol);
+            ui.fillRect(ox + 106, oy - 50, 62, 100, {0.26f, 0.16f, 0.04f, 0.6f});
+            ui.strokeRect(ox + 106, oy - 50, 62, 100, 2.2f, amber);
             Vec4 airCol = (pgrid.airlockBar < 0.2f) ? crimson : cyan;
-            ui.fillRect(ox + 206, oy - 38, 54, 76, {airCol.x * 0.3f, airCol.y * 0.3f, airCol.z * 0.3f, 0.7f});
-            ui.strokeRect(ox + 206, oy - 38, 54, 76, 2.2f, airCol);
-            // Engine Nacelles
-            ui.strokeRect(ox + 264, oy - 62, 42, 34, 2.0f, amber);
-            ui.strokeRect(ox + 264, oy + 28, 42, 34, 2.0f, amber);
+            ui.fillRect(ox + 172, oy - 34, 46, 68, {airCol.x * 0.3f, airCol.y * 0.3f, airCol.z * 0.3f, 0.7f});
+            ui.strokeRect(ox + 172, oy - 34, 46, 68, 2.2f, airCol);
+            ui.strokeRect(ox + 222, oy - 56, 36, 30, 2.0f, amber);
+            ui.strokeRect(ox + 222, oy + 26, 36, 30, 2.0f, amber);
 
-            // Callout labels (Flight Deck, Airlock, Reactor)
             char buf[64];
             std::snprintf(buf, sizeof(buf), "DECK: %.2f BAR", pgrid.flightDeckBar);
-            ui.text(285, 76, buf, 1.85f, green);
+            ui.text(302, 78, buf, 1.75f, green);
             std::snprintf(buf, sizeof(buf), "AIRLOCK: %.2f BAR", pgrid.airlockBar);
-            ui.text(285, 114, buf, 1.85f, pgrid.airlockBar < 0.2f ? crimson : cyan);
+            ui.text(302, 114, buf, 1.75f, pgrid.airlockBar < 0.2f ? crimson : cyan);
             std::snprintf(buf, sizeof(buf), "GRAV: %s", pgrid.gravPlatingActive ? "1.0G ON" : "0.0G OFF");
-            ui.text(285, 152, buf, 1.85f, pgrid.gravPlatingActive ? amberBright : crimson);
+            ui.text(302, 150, buf, 1.75f, pgrid.gravPlatingActive ? amberBright : crimson);
 
             std::snprintf(buf, sizeof(buf), "HULL: %d%%", static_cast<int>(playerHull / sp.maxHull * 100.0f));
             ui.text(44, 294, buf, 2.0f, hullCol);
@@ -304,24 +298,28 @@ public:
             endScreen();
         }
 
-        // ---- SLOT 5: PORT VESPER CONCOURSE MECHANICAL SPLIT-FLAP DEPARTURE BOARD (Concept Art 12!) ----
+        // ---- SLOT 5: DYNAMIC CONCOURSE MECHANICAL SPLIT-FLAP DEPARTURE BOARD ----
         {
-            beginScreen(5, "PORT VESPER // DEPARTURES & MARKET TICKER");
-            const char* rows[5] = {
-                "DOCK-01  CALYPSO      BOARDING     ON TIME",
-                "DOCK-04  SHACKLETON   ORBIT TUG    04 MIN ",
-                "GATE-12  FOUNDRY-09   VHI HAULER   11 MIN ",
-                "GATE-06  CINDER-GATE  TOD CUSTOMS  ACTIVE ",
-                "MARKET   SILICON WFR  +180% SPIKE  URGENT "
-            };
-            Vec4 rowCols[5] = {green, amberBright, amber, cyan, crimson};
+            const auto& sdef = getStarSystem(world.galaxy.activeSystemId);
+            const auto& sp = getShipSpec(playerArch);
+            std::string title = std::string(sdef.primaryHub).substr(0, 18) + " // DEPARTURES";
+            beginScreen(5, title);
+            int linkA = sdef.links[0] > 0 ? sdef.links[0] : 1;
+            int linkB = sdef.links[1] > 0 ? sdef.links[1] : 14;
+            std::string r0 = "DOCK-01  " + std::string(sp.code).substr(0, 10) + "  BOARDING  NOW";
+            std::string r1 = "GATE-01  " + std::string(getStarSystem(linkA).code) + " " + std::string(getStarSystem(linkA).name).substr(0, 10) + " OPEN";
+            std::string r2 = "GATE-02  " + std::string(getStarSystem(linkB).code) + " " + std::string(getStarSystem(linkB).name).substr(0, 10) + " ACTIVE";
+            std::string r3 = "RELAY    " + std::string(world.galaxy.systems[sdef.id - 1].commsRelayIntact ? "SECTOR LAW ONLINE" : "SIGNAL LOST!!");
+            std::string r4 = "SHORTAGE " + std::string(commodityName(clamp(sdef.primaryShortage, 0, 18))).substr(0, 14) + " HIGH !";
+            std::string rows[5] = {r0, r1, r2, r3, r4};
+            Vec4 rowCols[5] = {green, amberBright, cyan,
+                               world.galaxy.systems[sdef.id - 1].commsRelayIntact ? amber : crimson, crimson};
             for (int r = 0; r < 5; ++r) {
                 float ry = 66.0f + r * 58.0f;
-                // Mechanical split-flap horizontal divider cards
                 ui.fillRect(16, ry, W - 32, 46, {0.06f, 0.065f, 0.075f, 1.0f});
                 ui.strokeRect(16, ry, W - 32, 46, 1.5f, amberDim);
                 ui.line({16, ry + 23}, {W - 16, ry + 23}, 1.2f, {0.02f, 0.02f, 0.02f, 0.9f});
-                ui.text(26, ry + 15, rows[r], 1.75f, rowCols[r]);
+                ui.text(24, ry + 15, rows[r].substr(0, 29), 1.65f, rowCols[r]);
             }
             endScreen();
         }

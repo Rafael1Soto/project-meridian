@@ -84,9 +84,11 @@ struct StationConcourseState {
     }
 
     void update(float dt, float moveFwd, float moveRight, bool sprint, bool interact,
-                float mouseDX, float mouseDY, World& world, bool& outClick, bool& outBoardShip) {
+                float mouseDX, float mouseDY, World& world, bool& outClick, bool& outBoardShip,
+                int* outOpenUiRequest = nullptr) {
         outClick = false;
         outBoardShip = false;
+        if (outOpenUiRequest) *outOpenUiRequest = 0;
         contextPrompt.clear();
         focusedCrewId = -1;
 
@@ -110,7 +112,7 @@ struct StationConcourseState {
         if (tramZ < -26.0f) tramDir = 1.0f;
 
         // Check proximity to NPC Crew Specialists in "The Burnout" Cantina & Concourse
-        float bestD = 4.6f;
+        float bestD = 4.2f;
         for (auto& c : crew) {
             float d = std::sqrt((walkPos.x - c.stationPos.x) * (walkPos.x - c.stationPos.x) +
                                 (walkPos.z - c.stationPos.z) * (walkPos.z - c.stationPos.z));
@@ -119,6 +121,10 @@ struct StationConcourseState {
                 focusedCrewId = c.id;
             }
         }
+
+        auto distXZ = [&](float kx, float kz) {
+            return std::sqrt((walkPos.x - kx) * (walkPos.x - kx) + (walkPos.z - kz) * (walkPos.z - kz));
+        };
 
         if (focusedCrewId >= 0) {
             for (auto& c : crew) {
@@ -143,6 +149,15 @@ struct StationConcourseState {
                     break;
                 }
             }
+        } else if (distXZ(-4.8f, -6.5f) < 3.4f) {
+            contextPrompt = "[F] PORT VESPER MARKET TERMINAL — LEGAL & COMMODITY EXCHANGE";
+            if (interact) { if (outOpenUiRequest) *outOpenUiRequest = 1; outClick = true; }
+        } else if (distXZ(4.8f, -14.5f) < 3.4f) {
+            contextPrompt = "[F] FACTION REP & BOUNTY DESK — STANDINGS / CRIMESTAT CLEARANCE";
+            if (interact) { if (outOpenUiRequest) *outOpenUiRequest = 2; outClick = true; }
+        } else if (distXZ(5.0f, 2.5f) < 3.4f) {
+            contextPrompt = "[F] MOD-18 FIELD BENCH — INSTALL REFITS & SANITIZE KESTREL CORES";
+            if (interact) { if (outOpenUiRequest) *outOpenUiRequest = 3; outClick = true; }
         } else if (walkPos.z > 21.0f) {
             contextPrompt = "[F] RETURN THROUGH UDC-4 AIRLOCK TO YOUR SHIP  |  [M] MARKET";
             if (interact) {
@@ -152,7 +167,7 @@ struct StationConcourseState {
         } else if (walkPos.x < -5.2f) {
             contextPrompt = "DRYDOCK VIEWING GALLERY — BERTH 01  |  [U] RE-BOARD SHIP";
         } else {
-            contextPrompt = "PORT VESPER CONCOURSE  |  WALK EAST TO HIRE CREW AT THE BURNOUT  |  [U] BOARD SHIP";
+            contextPrompt = "PORT VESPER CONCOURSE  |  KIOSKS: MARKET / REP / MOD-18  |  [U] BOARD SHIP";
         }
     }
 };

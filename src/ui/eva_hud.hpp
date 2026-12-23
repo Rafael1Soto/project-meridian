@@ -331,25 +331,9 @@ private:
         const Vec4 amberBright{1.0f, 0.88f, 0.48f, 1.0f};
         const Vec4 smoke{0.04f, 0.045f, 0.05f, 0.76f};
 
-        // Curved EVA Helmet Gasket Frame around outer viewport perimeter
-        float bx = W * 0.042f;
+        // Outer viewport frame is now rendered as a true depth-cleared 3D PBR helmet gasket,
+        // brow camera pods, LEDs, and curved boom microphone (meshes.evaHelmetFrame).
         float by = H * 0.048f;
-        ui.fillRect(0, 0, W, by, rimOuter);
-        ui.fillRect(0, H - by, W, by, rimOuter);
-        ui.fillRect(0, by, bx, H - 2 * by, rimOuter);
-        ui.fillRect(W - bx, by, bx, H - 2 * by, rimOuter);
-        // Chamfered corner helmet seals
-        float cSz = W * 0.068f;
-        ui.addTri({bx, by}, {bx + cSz, by}, {bx, by + cSz}, rimOuter);
-        ui.addTri({W - bx, by}, {W - bx, by + cSz}, {W - bx - cSz, by}, rimOuter);
-        ui.addTri({bx, H - by}, {bx, H - by - cSz}, {bx + cSz, H - by}, rimOuter);
-        ui.addTri({W - bx, H - by}, {W - bx - cSz, H - by}, {W - bx, H - by - cSz}, rimOuter);
-        ui.strokeRect(bx, by, W - 2 * bx, H - 2 * by, 3.0f, rimInner);
-
-        // Helmet Internal Boom Microphone on lower-left (signature UI_Concept_01 detail!)
-        ui.line({bx, H * 0.62f}, {W * 0.165f, H * 0.715f}, 7.0f, {0.10f, 0.10f, 0.11f, 0.95f});
-        ui.fillCircle({W * 0.175f, H * 0.720f}, 16.0f, 16, {0.06f, 0.065f, 0.07f, 0.98f});
-        ui.strokeCircle({W * 0.175f, H * 0.720f}, 16.0f, 16, 1.5f, {0.22f, 0.23f, 0.25f, 0.8f});
 
         // Top-Center Horizontal Heading Tape (060 070 080 E 100 110)
         Vec3 fwd = camRot.forward();
@@ -372,14 +356,13 @@ private:
                 else if (nd == 180) std::snprintf(lbl, sizeof(lbl), "S");
                 else if (nd == 270) std::snprintf(lbl, sizeof(lbl), "W");
                 else std::snprintf(lbl, sizeof(lbl), "%03d", nd);
-                ui.textCentered(px, ty - 2, lbl, 1.5f, amberBright);
+                ui.textCenteredShadow(px, ty - 2, lbl, 1.5f, amberBright);
             }
         }
-        // Center heading caret
         ui.line({W * 0.5f, ty + 27}, {W * 0.5f - 6, ty + 35}, 2.0f, amberBright);
         ui.line({W * 0.5f, ty + 27}, {W * 0.5f + 6, ty + 35}, 2.0f, amberBright);
 
-        // Miniature 3D Attitude Nav-Ball Sphere right below heading tape!
+        // Miniature 3D Attitude Nav-Ball Sphere right below heading tape
         Vec2 nb{W * 0.5f, ty + 96.0f};
         float nbR = 46.0f;
         ui.fillCircle(nb, nbR, 32, {0.04f, 0.03f, 0.02f, 0.45f});
@@ -389,26 +372,33 @@ private:
         ui.line({nb.x - nbR - 10, nb.y}, {nb.x + nbR + 10, nb.y}, 1.4f, amberBright);
         ui.line({nb.x, nb.y - nbR - 8}, {nb.x, nb.y + nbR + 8}, 1.2f, amberDim);
 
-        // Projected Ship UDC-4 Collar & Station Waypoint Markers on Visor
+        // Projected Ship UDC-4 Collar, Comms Relay & Station Waypoint Markers on Visor
         Vec2 sp; float d = 0;
         if (projectToScreen(player.shipPos, camWorld, camRot, fovDeg, W, H, sp, d)) {
             char b[64];
             std::snprintf(b, sizeof(b), "UDC-4 DOCKING COLLAR - %.0fM", d);
-            ui.textCentered(sp.x, sp.y - 24, b, 1.45f, amberBright);
+            ui.textCenteredShadow(sp.x, sp.y - 24, b, 1.45f, amberBright);
             ui.strokeCircle(sp, 9.0f, 16, 1.8f, amber);
+        }
+        if (world.commsRelay.active && world.galaxy.systems[world.galaxy.activeSystemId - 1].commsRelayIntact &&
+            projectToScreen(world.commsRelay.pos, camWorld, camRot, fovDeg, W, H, sp, d) && d < 2400.0f) {
+            char b[64];
+            std::snprintf(b, sizeof(b), "COMMS RELAY - %.0fM", d);
+            ui.textCenteredShadow(sp.x, sp.y - 20, b, 1.25f, {0.34f, 0.88f, 1.0f, 0.95f});
+            ui.strokeRect(sp.x - 8, sp.y - 8, 16, 16, 1.4f, {0.34f, 0.88f, 1.0f, 0.92f});
         }
         const Station* nearSt = world.findNearestStation(player.evaPos, 15000.0);
         if (nearSt && projectToScreen(nearSt->pos, camWorld, camRot, fovDeg, W, H, sp, d)) {
             char b[64];
             std::snprintf(b, sizeof(b), "%s - %.1f KM", nearSt->name.c_str(), d / 1000.0f);
-            ui.text(sp.x + 12, sp.y - 6, b, 1.4f, amber);
+            ui.textShadow(sp.x + 12, sp.y - 6, b, 1.4f, amber);
         }
 
-        // Bottom-Left Smoked-Glass Life Support Telemetry Box (UI_Concept_01!)
+        // Bottom-Left Smoked-Glass Life Support Telemetry Box
         float lx = W * 0.16f, ly = H - by - 134.0f;
         ui.fillRect(lx, ly, 365, 114, smoke);
         ui.strokeRect(lx, ly, 365, 114, 1.6f, amberDim);
-        char buf[64];
+        char buf[80];
         std::snprintf(buf, sizeof(buf), "O2: %2d%%", static_cast<int>(player.suitO2 * 100));
         ui.text(lx + 14, ly + 14, buf, 1.55f, amberBright);
         ui.progressBar(lx + 114, ly + 14, 128, 12, player.suitO2, amberBright, {0.1f, 0.08f, 0.04f, 1.0f}, amberDim);
@@ -424,23 +414,26 @@ private:
         std::snprintf(buf, sizeof(buf), "MAG-BOOTS: %s", player.magBootsLocked ? "LOCKED [0.38G]" : "FREE DRIFT [0.00G]");
         ui.text(lx + 14, ly + 88, buf, 1.55f, player.magBootsLocked ? amberBright : Vec4{0.34f, 0.86f, 0.96f, 1.0f});
 
-        // Bottom-Right Smoked-Glass Tool / Weapon Box (UI_Concept_01!)
-        float rx = W - W * 0.18f - 305.0f, ry = H - by - 118.0f;
-        ui.fillRect(rx, ry, 305, 98, smoke);
-        ui.strokeRect(rx, ry, 305, 98, 1.6f, amberDim);
-        ui.text(rx + 14, ry + 14, "ARC-TORCH // BR-22 GARRISON", 1.5f, amberBright);
-        ui.text(rx + 14, ry + 40, "MODE: WELDER / 6.5MM AP", 1.4f, amber);
-        std::snprintf(buf, sizeof(buf), "%02d / %03d   [LMB] ACTIVATE", player.evaAmmo, player.evaAmmoReserve);
-        ui.text(rx + 14, ry + 66, buf, 1.65f, amberBright);
+        // Bottom-Right Smoked-Glass Tool / Dynamic Weapon Box
+        float rx = W - W * 0.18f - 320.0f, ry = H - by - 118.0f;
+        ui.fillRect(rx, ry, 320, 98, smoke);
+        ui.strokeRect(rx, ry, 320, 98, 1.6f, amberDim);
+        ui.text(rx + 14, ry + 14, player.loadout.currentWeapon().name, 1.48f, amberBright);
+        ui.text(rx + 14, ry + 40, std::string("ARMOR: ") + player.loadout.currentArmor().name, 1.25f, amber);
+        std::snprintf(buf, sizeof(buf), "%02d / %03d   [LMB] FIRE / WELD", player.evaAmmo, player.evaAmmoReserve);
+        ui.text(rx + 14, ry + 66, buf, 1.45f, amberBright);
 
-        // Center minimalist EVA reticle & context prompt
         Vec2 ctr{W * 0.5f, H * 0.5f};
         ui.strokeCircle(ctr, 5.0f, 16, 1.4f, amber);
+        if (world.law.inPenalHulk) {
+            std::string pmsg = "TARTARUS-IV SENTENCE: MINE " + std::to_string(world.law.penalQuotaRemaining) + " SCU ORE";
+            ui.textCenteredShadow(W * 0.5f, ty + 158.0f, pmsg, 1.45f, {0.98f, 0.30f, 0.18f, 0.98f});
+        }
         if (!player.contextPrompt.empty()) {
             float pw = ui.textWidth(player.contextPrompt, 1.55f) + 30.0f;
             ui.fillRect(ctr.x - pw * 0.5f, ctr.y + 38, pw, 30, smoke);
             ui.strokeRect(ctr.x - pw * 0.5f, ctr.y + 38, pw, 30, 1.5f, amberBright);
-            ui.textCentered(ctr.x, ctr.y + 47, player.contextPrompt, 1.55f, amberBright);
+            ui.textCenteredShadow(ctr.x, ctr.y + 47, player.contextPrompt, 1.55f, amberBright);
         }
         (void)timeSec;
     }

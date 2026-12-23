@@ -249,6 +249,15 @@ struct World {
     bool eddyBeaconVisible = false;
     Vec3d eddyPos{420.0, 65.0, -480.0};
 
+    // Physicalized Orbital Comms Relay Buoy (Sabotage/Destroy to blind CrimeStat!)
+    struct CommsRelayState {
+        bool active = false;
+        Vec3d pos{460.0, 95.0, -540.0};
+        float hp = 600.0f;
+        float maxHp = 600.0f;
+    };
+    CommsRelayState commsRelay;
+
     void pushComms(const std::string& sender, const std::string& text, Vec3 col = {0.96f, 0.72f, 0.28f}) {
         commsLog.push_back({sender, text, static_cast<float>(simTime), col});
         if (commsLog.size() > 16) commsLog.erase(commsLog.begin());
@@ -519,7 +528,7 @@ struct World {
             bodies.push_back({"Vespera", 2, {-68000.0, 14000.0, -95000.0}, 28000.0f, 1, false, 1.4f, 2.0f, {0, 1, 0}, {0.82f, 0.44f, 0.28f}, 1.1f, 0.0012f});
             bodies.push_back({"Brimstone", 4, zones[3].anchorPos + Vec3d{36000.0, 14000.0, -78000.0}, 44000.0f, 3, true, 1.36f, 2.35f, Vec3{-0.18f, 0.96f, 0.21f}.normalized(), {0.88f, 0.68f, 0.44f}, 0.7f, 0.0025f});
             bodies.push_back({"Kestrel's Watch", 4, zones[3].anchorPos + Vec3d{-14000.0, -16500.0, -14000.0}, 12500.0f, 4, false, 1.4f, 2.0f, {0, 1, 0}, {0.55f, 0.76f, 0.94f}, 0.2f, 0.002f});
-            bodies.push_back({"Gate-Shepherd Moon", 6, zones[5].anchorPos + Vec3d{-7500.0, 4200.0, -24500.0}, 17200.0f, 2, true, 1.38f, 2.12f, Vec3{0.34f, 0.91f, -0.22f}.normalized(), {0.64f, 0.68f, 0.74f}, 0.5f, 0.0015f});
+            bodies.push_back({"Gate-Shepherd Moon", 6, zones[5].anchorPos + Vec3d{-19500.0, -14500.0, -34000.0}, 16200.0f, 2, true, 1.38f, 2.12f, Vec3{0.34f, 0.91f, -0.22f}.normalized(), {0.64f, 0.68f, 0.74f}, 0.5f, 0.0015f});
 
             Station portVesper = makeStation(1, "PORT VESPER", "FMC Freeport & Drydock Hub", 2, Faction::FMC, 0, {260.0, 38.0, -780.0}, Quat::fromEuler(0.12f, -0.52f, 0.08f), 460.0f, false);
             portVesper.market[(int)CommodityId::SiliconWafers].stock = 14;
@@ -674,10 +683,46 @@ struct World {
             }
         }
 
+        // Spawn physicalized Orbital Comms Relay Buoy in regulated systems
+        if (sdef.security > 0.15f) {
+            commsRelay.active = true;
+            commsRelay.pos = {460.0, 95.0, -540.0};
+            commsRelay.maxHp = 600.0f;
+            commsRelay.hp = sysRt.commsRelayIntact ? 600.0f : 0.0f;
+        } else {
+            commsRelay.active = false;
+            commsRelay.hp = 0.0f;
+        }
+
+        if (systemId != 14) {
+            generateRadiantContracts(systemId);
+        }
+
         eddyBeaconVisible = sysRt.slipEddyActive;
         eddyPos = {-380.0, 62.0, -460.0};
         playerActiveZone = 2;
         selectedMapZoneId = 2;
+    }
+
+    void generateRadiantContracts(int systemId) {
+        const auto& sdef = getStarSystem(systemId);
+        missions.clear();
+        std::string sysLabel = std::string(sdef.code) + " " + sdef.name;
+        int expComm = clamp(sdef.primaryExport, 0, 18);
+        int shoComm = clamp(sdef.primaryShortage, 0, 18);
+        int baseReward = 14000 + (systemId % 5) * 3500;
+        missions.push_back({100 + systemId * 4, "SUPPLY SHORTAGE: " + std::string(commodityName(shoComm)),
+                            sdef.primaryHub, "Deliver 2x " + std::string(commodityName(shoComm)) + " to " + sysLabel + " market.",
+                            systemId, 2, baseReward, 0.0f, true, false});
+        missions.push_back({101 + systemId * 4, "BELT EXTRACTION: " + sysLabel,
+                            factionTag(sdef.owner), "Crack asteroids in " + sysLabel + " Resource Belt (Z-03).",
+                            systemId, 3, baseReward + 4000, 0.0f, true, false});
+        missions.push_back({102 + systemId * 4, "BLACK-BOX SALVAGE (" + std::string(sdef.code) + ")",
+                            "MERIDIAN ARCHIVE", "EVA extract Black-Box from " + std::string(sdef.code) + " Cascade Derelict.",
+                            systemId, 3, baseReward + 9000, 0.0f, true, false});
+        missions.push_back({103 + systemId * 4, "PATROL & INTERCEPT (" + std::string(commodityName(expComm)) + ")",
+                            factionTag(sdef.owner), "Neutralize 2 hostile raiders/Kestrel units threatening " + sysLabel + ".",
+                            systemId, 2, baseReward + 12000, 0.0f, true, false});
     }
 
     // Build or expand a Player Modular Station in the active system (Doc 15 & Doc 20 §4!)
@@ -1047,6 +1092,18 @@ struct World {
                             pushComms("EVA COMBAT", eh.label + " neutralized! Salvaged 1x " + commodityName(eh.lootCommodity) + " (+4,500 MC).", {0.35f, 0.94f, 0.58f});
                         }
                         break;
+                    }
+                }
+                // Check physicalized Orbital Comms Relay Buoy
+                if (!hit && commsRelay.active && curSysRt.commsRelayIntact && (commsRelay.pos - p.pos).length() < 26.0) {
+                    hit = true;
+                    commsRelay.hp -= p.damage;
+                    spawnSparks(p.pos, {0.35f, 0.85f, 1.0f}, 14, 38.0f);
+                    if (commsRelay.hp <= 0.0f) {
+                        commsRelay.hp = 0.0f;
+                        galaxy.systems[galaxy.activeSystemId - 1].commsRelayIntact = false;
+                        pushComms("EW SABOTAGE", "Orbital Comms Relay DESTROYED! Sector CrimeStat reporting OFFLINE.", {1.0f, 0.62f, 0.16f});
+                        spawnSparks(commsRelay.pos, {1.0f, 0.55f, 0.12f}, 48, 82.0f);
                     }
                 }
                 if (!hit) {

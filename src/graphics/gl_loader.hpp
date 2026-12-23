@@ -7,6 +7,13 @@
 #include <iostream>
 #include <string>
 
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+
 namespace meridian::gl {
 
 // Minimal self-contained OpenGL 3.3+ Core function table loaded via SDL_GL_GetProcAddress
@@ -49,9 +56,12 @@ struct GLFuncs {
     PFNGLDELETEFRAMEBUFFERSPROC DeleteFramebuffers = nullptr;
     PFNGLBINDFRAMEBUFFERPROC BindFramebuffer = nullptr;
     PFNGLFRAMEBUFFERTEXTURE2DPROC FramebufferTexture2D = nullptr;
+    PFNGLBLITFRAMEBUFFERPROC BlitFramebuffer = nullptr;
     PFNGLGENRENDERBUFFERSPROC GenRenderbuffers = nullptr;
+    PFNGLDELETERENDERBUFFERSPROC DeleteRenderbuffers = nullptr;
     PFNGLBINDRENDERBUFFERPROC BindRenderbuffer = nullptr;
     PFNGLRENDERBUFFERSTORAGEPROC RenderbufferStorage = nullptr;
+    PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC RenderbufferStorageMultisample = nullptr;
     PFNGLFRAMEBUFFERRENDERBUFFERPROC FramebufferRenderbuffer = nullptr;
     PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus = nullptr;
     PFNGLDRAWBUFFERSPROC DrawBuffers = nullptr;
@@ -111,9 +121,12 @@ inline bool loadAll() {
     ok &= loadFn(fn.DeleteFramebuffers, "glDeleteFramebuffers");
     ok &= loadFn(fn.BindFramebuffer, "glBindFramebuffer");
     ok &= loadFn(fn.FramebufferTexture2D, "glFramebufferTexture2D");
+    ok &= loadFn(fn.BlitFramebuffer, "glBlitFramebuffer");
     ok &= loadFn(fn.GenRenderbuffers, "glGenRenderbuffers");
+    ok &= loadFn(fn.DeleteRenderbuffers, "glDeleteRenderbuffers");
     ok &= loadFn(fn.BindRenderbuffer, "glBindRenderbuffer");
     ok &= loadFn(fn.RenderbufferStorage, "glRenderbufferStorage");
+    ok &= loadFn(fn.RenderbufferStorageMultisample, "glRenderbufferStorageMultisample");
     ok &= loadFn(fn.FramebufferRenderbuffer, "glFramebufferRenderbuffer");
     ok &= loadFn(fn.CheckFramebufferStatus, "glCheckFramebufferStatus");
     ok &= loadFn(fn.DrawBuffers, "glDrawBuffers");

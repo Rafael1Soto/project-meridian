@@ -254,6 +254,16 @@ public:
     void textCentered(float cx, float y, const std::string& s, float scale, Vec4 col) {
         text(cx - textWidth(s, scale) * 0.5f, y, s, scale, col);
     }
+
+    void textShadow(float x, float y, const std::string& s, float scale, Vec4 col, Vec4 shadowCol = {0.0f, 0.0f, 0.0f, 0.72f}) {
+        float off = std::max(1.0f, scale * 0.75f);
+        text(x + off, y + off, s, scale, shadowCol);
+        text(x, y, s, scale, col);
+    }
+
+    void textCenteredShadow(float cx, float y, const std::string& s, float scale, Vec4 col, Vec4 shadowCol = {0.0f, 0.0f, 0.0f, 0.72f}) {
+        textShadow(cx - textWidth(s, scale) * 0.5f, y, s, scale, col, shadowCol);
+    }
 };
 
 } // namespace meridian

@@ -65,6 +65,7 @@ struct PlayerState {
     bool nearAirlock = false;
     bool nearPilotSeat = false;
     std::string contextPrompt;
+    int pendingUiAction = 0; // 1=Market, 2=Factions/Law, 3=MOD-18 Bench
 
     // Zero-G EVA State
     Vec3d evaPos{0.0, 42.0, 275.0};
@@ -122,6 +123,8 @@ struct PlayerState {
         world.initNewCampaign(startId, kestrelAggr);
         initSubsystems();
         const auto& st = allGameStarts()[static_cast<size_t>(startId)];
+        world.empire.ownedShips.fill(false);
+        world.empire.ownedShips[static_cast<size_t>(st.startShip)] = true;
         switchShip(st.startShip, &world.empire);
 
         // Start-specific gear & armor
@@ -137,6 +140,7 @@ struct PlayerState {
             loadout.ownedArmor[10] = true; loadout.equippedArmorId = 10; // Corona-Gold
             loadout.ownedWeapons[7] = true; loadout.equippedWeaponId = 7; // Helios Pulse-C
         } else if (startId == GameStartId::CustomArchitect) {
+            world.empire.ownedShips.fill(true);
             loadout.ownedArmor[10] = true; loadout.ownedArmor[6] = true; loadout.equippedArmorId = 10;
             loadout.ownedWeapons[3] = true; loadout.ownedWeapons[7] = true; loadout.equippedWeaponId = 7;
         }
@@ -591,6 +595,15 @@ struct PlayerState {
                             if (mined > 0) {
                                 world.playerCargo[comm] += mined;
                                 world.pushComms("MINING LASER", "Core cracked! Extracted +" + std::to_string(mined) + " SCU " + commodityName(comm) + ".", {0.98f, 0.68f, 0.22f});
+                                if (world.law.inPenalHulk && world.law.penalQuotaRemaining > 0) {
+                                    world.law.penalQuotaRemaining = std::max(0, world.law.penalQuotaRemaining - mined);
+                                    if (world.law.penalQuotaRemaining == 0) {
+                                        world.law.clearRecord();
+                                        world.pushComms("TARTARUS-IV WARDEN", "Penal mining quota COMPLETE. Record cleared — released to Sirius-Gate!", {0.34f, 0.94f, 0.58f});
+                                    } else {
+                                        world.pushComms("TARTARUS-IV WARDEN", "Penal ore quota remaining: " + std::to_string(world.law.penalQuotaRemaining) + " SCU.", {0.98f, 0.72f, 0.24f});
+                                    }
+                                }
                                 if (world.missions.size() >= 2 && !world.missions[1].completed) {
                                     world.missions[1].progress = std::min(1.0f, world.missions[1].progress + 0.5f);
                                     if (world.missions[1].progress >= 1.0f) {
@@ -667,10 +680,27 @@ struct PlayerState {
                 double distToShip = (evaPos - shipPos).length();
                 magBootsLocked = (distToShip < 16.0);
 
-                // EVA Core Extraction from Soft-Dead Kestrel Hulls (Doc 13 §5!)
+                // EVA Comms Relay Buoy Sabotage / Hack (Doc 19 Physicalized Crime!)
+                auto& curSysRt = world.galaxy.systems[world.galaxy.activeSystemId - 1];
+                if (world.commsRelay.active && curSysRt.commsRelayIntact && (evaPos - world.commsRelay.pos).length() < 85.0) {
+                    contextPrompt = "[F] HACK & DISABLE SECTOR COMMS RELAY BUOY (BLIND CRIMESTAT)";
+                    if (in.interact) {
+                        curSysRt.commsRelayIntact = false;
+                        world.commsRelay.hp = 0.0f;
+                        world.spawnSparks(world.commsRelay.pos, {0.35f, 0.85f, 1.0f}, 24, 28.0f);
+                        world.pushComms("EW SABOTAGE", "Sector Comms Relay hacked OFFLINE! CrimeStat reporting blinded in " + std::string(getStarSystem(world.galaxy.activeSystemId).code) + ".", {0.98f, 0.68f, 0.22f});
+                        outInteractClick = true;
+                    }
+                }
+
+                // EVA Core Extraction & Non-Kestrel Soft-Death Ship Capture!
                 for (auto& sh : world.ships) {
                     if (sh.softDead && !sh.coreExtracted && (evaPos - sh.pos).length() < 65.0) {
-                        contextPrompt = "[F] EXTRACT SALVAGE / KESTREL CORE FROM " + sh.callsign;
+                        if (sh.faction == Faction::Kestrel) {
+                            contextPrompt = "[F] EXTRACT KESTREL CORE FROM " + sh.callsign;
+                        } else {
+                            contextPrompt = "[F] BOARD & CAPTURE " + sh.callsign + " (+FLEET & SALVAGE)";
+                        }
                         if (in.interact) {
                             sh.coreExtracted = true;
                             if (sh.faction == Faction::Kestrel) {
@@ -678,9 +708,17 @@ struct PlayerState {
                                 world.playerCargo[static_cast<int>(CommodityId::ModKestrelAlloy)]++;
                                 world.pushComms("EVA CORE EXTRACTION", "Extracted ILL-05 Unscrubbed Kestrel Core + MOD-03 Alloy! WARNING: Firmware contamination risk — sanitize at MOD-18!", {0.98f, 0.45f, 0.16f});
                             } else {
+                                sh.faction = Faction::Player;
+                                sh.playerOwned = true;
+                                sh.hostile = false;
+                                sh.softDead = false;
+                                sh.hull = sh.maxHull * 0.35f;
+                                sh.order = FleetOrderType::EscortPlayer;
+                                world.playerFleetRoster.push_back(sh);
+                                world.empire.ownedShips[static_cast<size_t>(sh.archetype)] = true;
                                 world.playerCargo[static_cast<int>(CommodityId::ModOpticalGyros)]++;
                                 world.playerCredits += 8500;
-                                world.pushComms("EVA SALVAGE", "Stripped intact avionics & MOD-05 Optical Gyros from " + sh.callsign + " (+8,500 MC).", {0.35f, 0.92f, 0.58f});
+                                world.pushComms("BOARDING COMPLETE", sh.callsign + " captured & commissioned into your escort fleet (+1x MOD-05, +8,500 MC)!", {0.35f, 0.94f, 0.58f});
                             }
                             outInteractClick = true;
                         }
@@ -775,9 +813,11 @@ struct PlayerState {
                 }
             } else if (mode == PlayerMode::StationConcourse) {
                 bool cClick = false, boardShip = false;
+                int uiReq = 0;
                 concourse.update(dt, in.moveForward, in.moveRight, in.boost, in.interact,
-                                 uiBlocked ? 0.0f : in.mouseDX, uiBlocked ? 0.0f : in.mouseDY, world, cClick, boardShip);
+                                 uiBlocked ? 0.0f : in.mouseDX, uiBlocked ? 0.0f : in.mouseDY, world, cClick, boardShip, &uiReq);
                 if (cClick) outInteractClick = true;
+                if (uiReq != 0) pendingUiAction = uiReq;
                 if (boardShip) toggleStationConcourse(world);
                 contextPrompt = concourse.contextPrompt;
                 thrustFactor = 0.04f;
@@ -811,6 +851,10 @@ struct PlayerState {
                 if (d < bestZDist) { bestZDist = d; world.playerActiveZone = z.id; }
             }
         }
+
+        if (hull <= 0.0f && mode != PlayerMode::StationConcourse && mode != PlayerMode::SurfaceRover) {
+            handleShipLoss(world);
+        }
     }
 
     void applyDamage(float dmg) {
@@ -826,9 +870,43 @@ struct PlayerState {
             hull -= dmg;
             hullDamageVisual = clamp(hullDamageVisual + dmg / 550.0f, 0.0f, 1.0f);
         }
-        if (hull < 120.0f) {
-            hull = 120.0f;
-            pgrid.emergencyRedAlert = true;
+        if (hull < 0.0f) hull = 0.0f;
+        pgrid.emergencyRedAlert = (hull < 200.0f);
+    }
+
+    // Real Ship-Loss Consequence Loop: Arrest to Tartarus-IV Penal Hulk (S-06) or Escape Pod Insurance Rescue!
+    void handleShipLoss(World& world) {
+        const auto& sdef = getStarSystem(world.galaxy.activeSystemId);
+        if (world.law.crimeStatTier >= 2 && sdef.security > 0.15f) {
+            world.law.inPenalHulk = true;
+            world.law.penalQuotaRemaining = 6;
+            world.hydrateSystem(6); // S-06 Sirius-Gate (Tartarus-IV Penal Hulk)
+            switchShip(ShipArchetype::Pebble, &world.empire);
+            hull = getShipSpec(ShipArchetype::Pebble).maxHull * 0.45f;
+            hullDamageVisual = 0.55f;
+            shipPos = {18.0, 48.0, -245.0};
+            shipVel = {0, 0, 0};
+            dockedAtStation = false;
+            mode = PlayerMode::CockpitFlight;
+            pgrid.emergencyRedAlert = false;
+            world.pushComms("TOD PROVOST", "HULL BREACH! Arrested & remanded to TARTARUS-IV (S-06). Mine 6 SCU ore to clear sentence!", {0.98f, 0.30f, 0.18f});
+        } else {
+            int64_t fee = world.playerCredits / 10;
+            world.playerCredits = std::max<int64_t>(0, world.playerCredits - fee);
+            const auto& sp = getShipSpec(shipType);
+            hull = sp.maxHull;
+            shield = sp.maxShield;
+            hullDamageVisual = 0.25f;
+            hullWeldVisual = 0.35f;
+            if (!world.stations.empty()) {
+                shipPos = world.stations[0].pos + Vec3d{0.0, 40.0, 260.0};
+                dockedAtStation = true;
+                dockedStationId = world.stations[0].id;
+            }
+            shipVel = {0, 0, 0};
+            mode = PlayerMode::CockpitFlight;
+            pgrid.emergencyRedAlert = false;
+            world.pushComms("ESCAPE POD RESCUE", "Pod recovered to nearest friendly dock. Insurance deductible: -" + std::to_string(fee) + " MC.", {0.98f, 0.72f, 0.24f});
         }
     }
 

@@ -113,6 +113,7 @@ struct EmpireState {
     std::vector<PlayerStation> stations;
     std::array<bool, 12> installedRefits{};
     std::array<bool, static_cast<size_t>(ShipArchetype::COUNT)> unlockedBlueprints{};
+    std::array<bool, static_cast<size_t>(ShipArchetype::COUNT)> ownedShips{};
     int nextStationId = 1;
     int coresSanitized = 0;
 
@@ -120,6 +121,7 @@ struct EmpireState {
         stations.clear();
         installedRefits.fill(false);
         unlockedBlueprints.fill(false);
+        ownedShips.fill(false);
         nextStationId = 1;
         coresSanitized = 0;
         // Starter civilian/frontier blueprints unlocked by default
@@ -131,6 +133,7 @@ struct EmpireState {
         unlockedBlueprints[static_cast<size_t>(ShipArchetype::Boreas)] = true;
         unlockedBlueprints[static_cast<size_t>(ShipArchetype::Drifter)] = true;
         unlockedBlueprints[static_cast<size_t>(ShipArchetype::Horizon)] = true;
+        ownedShips[static_cast<size_t>(ShipArchetype::Calypso)] = true;
     }
 
     // Aggregate deterministic refit multipliers for live ship physics & combat

@@ -31,7 +31,7 @@ public:
         std::ofstream out(getSavePath(slot), std::ios::trunc);
         if (!out) return false;
 
-        out << "MERIDIAN_SAVE_V2\n";
+        out << "MERIDIAN_SAVE_V3\n";
         out << "START " << static_cast<int>(world.campaign.activeStart) << "\n";
         out << "SYSTEM " << world.galaxy.activeSystemId << " " << world.playerActiveZone << "\n";
         out << "CREDITS " << world.playerCredits << " " << world.campaign.corporateDebtMC << "\n";
@@ -42,6 +42,7 @@ public:
             << " " << player.loadout.health << " " << player.loadout.medPens << " " << player.loadout.antiRadInjectors << "\n";
         out << "LAW " << world.law.crimeStatTier << " " << world.law.bountyMC << " "
             << (world.law.globalInternalTradeOnly ? 1 : 0) << " " << (world.law.globalAvoidKestrel ? 1 : 0) << "\n";
+        out << "PENAL " << (world.law.inPenalHulk ? 1 : 0) << " " << world.law.penalQuotaRemaining << "\n";
         out << "GALAXY_FLAGS " << (world.galaxy.relinkRing1Repaired ? 1 : 0) << " "
             << (world.galaxy.relinkRing2Repaired ? 1 : 0) << " "
             << (world.galaxy.slipBuoy13_24Deployed ? 1 : 0) << " "
@@ -82,6 +83,18 @@ public:
         }
         out << "\n";
 
+        out << "OWNED_SHIPS";
+        for (size_t i = 0; i < world.empire.ownedShips.size(); ++i) {
+            out << " " << (world.empire.ownedShips[i] ? 1 : 0);
+        }
+        out << "\n";
+
+        out << "FLEET_COUNT " << world.playerFleetRoster.size() << "\n";
+        for (const auto& fs : world.playerFleetRoster) {
+            out << "FLT " << fs.id << " " << static_cast<int>(fs.archetype) << " "
+                << static_cast<int>(fs.order) << " " << fs.hull << " " << fs.maxHull << "\n";
+        }
+
         out << "STATIONS " << world.empire.stations.size() << "\n";
         for (const auto& ps : world.empire.stations) {
             out << "ST " << ps.id << " " << ps.systemId << " " << ps.zoneId << " "
@@ -102,7 +115,7 @@ public:
         if (!in) return false;
         std::string header;
         std::getline(in, header);
-        if (header != "MERIDIAN_SAVE_V2") return false;
+        if (header != "MERIDIAN_SAVE_V2" && header != "MERIDIAN_SAVE_V3") return false;
 
         world.initNewCampaign(GameStartId::IndependentSpacer, 1.0f);
         player.initSubsystems();
@@ -110,6 +123,9 @@ public:
         int loadedSys = 14;
         int loadedZone = 2;
         Vec3d loadedPos{18.0, 48.0, -245.0};
+        bool hasOwnedShipsLine = false;
+        bool hasFleetLine = false;
+        std::vector<NpcShip> loadedRoster;
         std::string line;
         while (std::getline(in, line)) {
             std::istringstream iss(line);
@@ -135,6 +151,9 @@ public:
                 iss >> world.law.crimeStatTier >> world.law.bountyMC >> i1 >> i2;
                 world.law.globalInternalTradeOnly = (i1 != 0);
                 world.law.globalAvoidKestrel = (i2 != 0);
+            } else if (tag == "PENAL") {
+                int p = 0; iss >> p >> world.law.penalQuotaRemaining;
+                world.law.inPenalHulk = (p != 0);
             } else if (tag == "GALAXY_FLAGS") {
                 int r1 = 0, r2 = 0, b1 = 0, b2 = 0;
                 iss >> r1 >> r2 >> b1 >> b2 >> world.galaxy.kestrelAggression;
@@ -160,6 +179,29 @@ public:
                 for (size_t i = 0; i < world.empire.unlockedBlueprints.size(); ++i) {
                     int v = 0; iss >> v; world.empire.unlockedBlueprints[i] = (v != 0);
                 }
+            } else if (tag == "OWNED_SHIPS") {
+                hasOwnedShipsLine = true;
+                for (size_t i = 0; i < world.empire.ownedShips.size(); ++i) {
+                    int v = 0; iss >> v; world.empire.ownedShips[i] = (v != 0);
+                }
+            } else if (tag == "FLEET_COUNT") {
+                hasFleetLine = true;
+            } else if (tag == "FLT") {
+                int id = 1, arch = 0, ord = 0;
+                float hp = 1000.0f, mhp = 1000.0f;
+                iss >> id >> arch >> ord >> hp >> mhp;
+                ShipArchetype a = static_cast<ShipArchetype>(clamp(arch, 0, 37));
+                const auto& sp = getShipSpec(a);
+                NpcShip ns;
+                ns.id = id;
+                ns.callsign = std::string(sp.code) + " WING-" + std::to_string(id);
+                ns.archetype = a;
+                ns.faction = Faction::Player;
+                ns.playerOwned = true;
+                ns.order = static_cast<FleetOrderType>(clamp(ord, 0, 6));
+                ns.hull = hp; ns.maxHull = mhp;
+                ns.shield = sp.maxShield; ns.maxShield = sp.maxShield;
+                loadedRoster.push_back(ns);
             } else if (tag == "ST") {
                 PlayerStation ps;
                 size_t mCount = 0;
@@ -177,6 +219,13 @@ public:
                     }
                 }
             }
+        }
+
+        if (!hasOwnedShipsLine) {
+            world.empire.ownedShips[static_cast<size_t>(player.shipType)] = true;
+        }
+        if (hasFleetLine) {
+            world.playerFleetRoster = loadedRoster;
         }
 
         world.hydrateSystem(loadedSys);

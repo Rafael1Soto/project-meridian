@@ -432,15 +432,33 @@ public:
             for (int idx = sMin; idx < sMax; ++idx) {
                 const auto& sp = specs[idx];
                 bool cur = (static_cast<int>(player.shipType) == idx);
+                bool owned = world.empire.ownedShips[idx];
+                bool canBuy = (world.playerCredits >= sp.priceMC);
                 ui.fillRect(rpX + 12, ry, rpW - 24, rowH - 3, cur ? Vec4{0.10f, 0.26f, 0.18f, 0.96f} : Vec4{0.075f, 0.10f, 0.14f, 0.92f});
-                ui.strokeRect(rpX + 12, ry, rpW - 24, rowH - 3, 1.1f, cur ? emerald : borderSlate);
+                ui.strokeRect(rpX + 12, ry, rpW - 24, rowH - 3, 1.1f, cur ? emerald : (owned ? cyan : borderSlate));
                 char l1[128], l2[128];
-                std::snprintf(l1, sizeof(l1), "[%s] %s %s (%s)", sp.shipClass, sp.code, sp.name, factionTag(sp.primaryFaction));
-                std::snprintf(l2, sizeof(l2), "%.0fM | %d SCU | HP:%.0f | %lld MC", sp.lengthM, sp.cargoSCU, sp.maxHull, (long long)sp.priceMC);
-                ui.text(rpX + 20, ry + 5, l1, 1.12f, cur ? emerald : amber);
-                ui.text(rpX + 20, ry + 21, l2, 1.0f, textWhite);
-                if (rowH >= 46.0f) ui.text(rpX + 20, ry + 34, sp.role, 0.96f, textMuted);
-                buttons.push_back({rpX + 12, ry, rpW - 24, rowH - 3, 7, idx, 0});
+                std::snprintf(l1, sizeof(l1), "[%s] %s %s", sp.shipClass, sp.code, sp.name);
+                std::snprintf(l2, sizeof(l2), "%.0fM | %d SCU | %lldK MC", sp.lengthM, sp.cargoSCU, (long long)(sp.priceMC / 1000));
+                ui.text(rpX + 18, ry + 5, l1, 1.05f, cur ? emerald : (owned ? cyan : amber));
+                ui.text(rpX + 18, ry + 21, l2, 0.95f, textWhite);
+                if (rowH >= 48.0f) ui.text(rpX + 18, ry + 35, sp.role, 0.90f, textMuted);
+
+                // BOARD / BUY button
+                float btnW = 58.0f, btnH = std::min(22.0f, rowH - 12.0f);
+                float bx1 = rpX + rpW - 140.0f;
+                float bx2 = rpX + rpW - 76.0f;
+                float by = ry + (rowH - 3 - btnH) * 0.5f;
+                const char* lbl = cur ? "ACTIVE" : (owned ? "BOARD" : "BUY");
+                ui.fillRect(bx1, by, btnW, btnH, owned ? Vec4{0.10f, 0.26f, 0.22f, 1.0f} : (canBuy ? Vec4{0.26f, 0.18f, 0.06f, 1.0f} : Vec4{0.09f, 0.10f, 0.13f, 0.85f}));
+                ui.strokeRect(bx1, by, btnW, btnH, 1.0f, owned ? emerald : (canBuy ? amber : borderSlate));
+                ui.textCentered(bx1 + btnW * 0.5f, by + btnH * 0.5f - 4.0f, lbl, 0.90f, owned ? emerald : (canBuy ? amber : textMuted));
+                buttons.push_back({bx1, by, btnW, btnH, 7, idx, 0});
+
+                // +FLEET commission button
+                ui.fillRect(bx2, by, btnW, btnH, (owned || canBuy) ? Vec4{0.08f, 0.20f, 0.30f, 1.0f} : Vec4{0.08f, 0.09f, 0.12f, 0.8f});
+                ui.strokeRect(bx2, by, btnW, btnH, 1.0f, (owned || canBuy) ? cyan : borderSlate);
+                ui.textCentered(bx2 + btnW * 0.5f, by + btnH * 0.5f - 4.0f, "+FLEET", 0.90f, (owned || canBuy) ? cyan : textMuted);
+                buttons.push_back({bx2, by, btnW, btnH, 17, idx, 0});
                 ry += rowH;
             }
         } else {
@@ -549,9 +567,46 @@ public:
                         }
                     }
                 } else if (b.actionType == 7) {
-                    player.switchShip(static_cast<ShipArchetype>(b.argA), &world.empire);
-                    const auto& sp = getShipSpec(player.shipType);
-                    world.pushComms("DRYDOCK CONTROL", std::string("Command transferred to ") + sp.code + " " + sp.name + " (CLASS " + sp.shipClass + ").", {0.98f, 0.72f, 0.24f});
+                    ShipArchetype arch = static_cast<ShipArchetype>(b.argA);
+                    const auto& sp = getShipSpec(arch);
+                    if (world.empire.ownedShips[b.argA]) {
+                        player.switchShip(arch, &world.empire);
+                        world.pushComms("DRYDOCK CONTROL", std::string("Command transferred to ") + sp.code + " " + sp.name + " (CLASS " + sp.shipClass + ").", {0.98f, 0.72f, 0.24f});
+                    } else if (world.playerCredits >= sp.priceMC) {
+                        world.playerCredits -= sp.priceMC;
+                        world.empire.ownedShips[b.argA] = true;
+                        player.switchShip(arch, &world.empire);
+                        world.pushComms("DRYDOCK PURCHASE", std::string("Purchased & boarded ") + sp.code + " " + sp.name + " (-" + std::to_string(sp.priceMC) + " MC).", {0.34f, 0.94f, 0.58f});
+                    } else {
+                        world.pushComms("DRYDOCK CONTROL", "Insufficient credits for " + std::string(sp.name) + " (" + std::to_string(sp.priceMC) + " MC required).", {0.96f, 0.36f, 0.22f});
+                    }
+                } else if (b.actionType == 17) {
+                    ShipArchetype arch = static_cast<ShipArchetype>(b.argA);
+                    const auto& sp = getShipSpec(arch);
+                    if (world.empire.ownedShips[b.argA] || world.playerCredits >= sp.priceMC) {
+                        if (!world.empire.ownedShips[b.argA]) {
+                            world.playerCredits -= sp.priceMC;
+                            world.empire.ownedShips[b.argA] = true;
+                        }
+                        int newId = 500 + static_cast<int>(world.playerFleetRoster.size());
+                        NpcShip ns;
+                        ns.id = newId;
+                        ns.callsign = std::string(sp.code) + " WING-" + std::to_string(world.playerFleetRoster.size() + 1);
+                        ns.archetype = arch;
+                        ns.faction = Faction::Player;
+                        ns.playerOwned = true;
+                        ns.hostile = false;
+                        ns.zoneId = world.playerActiveZone;
+                        ns.pos = player.shipPos + Vec3d{85.0 * (world.playerFleetRoster.size() + 1), 15.0, -90.0};
+                        ns.hull = sp.maxHull; ns.maxHull = sp.maxHull;
+                        ns.shield = sp.maxShield; ns.maxShield = sp.maxShield;
+                        ns.order = FleetOrderType::EscortPlayer;
+                        world.playerFleetRoster.push_back(ns);
+                        world.ships.push_back(ns);
+                        world.pushComms("FLEET COMMISSION", ns.callsign + " deployed to escort wing!", {0.35f, 0.92f, 0.98f});
+                    } else {
+                        world.pushComms("FLEET COMMISSION", "Insufficient credits to commission " + std::string(sp.name) + ".", {0.96f, 0.36f, 0.22f});
+                    }
                 } else if (b.actionType == 8) {
                     world.setaMultiplier = static_cast<float>(b.argA);
                 } else if (b.actionType == 9) {

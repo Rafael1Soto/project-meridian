@@ -74,7 +74,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.pgrid.radiatorGlow = 0.42f;
     player.orbitYaw = -2.28f;
     player.orbitPitch = 0.28f;
-    player.orbitDist = 39.0f;
+    player.orbitDist = 50.0f;
     if (!world.ships.empty()) {
         world.ships[0].pos = player.shipPos + Vec3d{62.0, 28.0, -102.0};
         world.ships[0].rot = Quat::fromEuler(0.04f, 0.55f, 0.04f);
@@ -204,19 +204,19 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     world.hydrateSystem(36); // S-36 Omega-Core!
     player.switchShip(ShipArchetype::Vanguard, &world.empire);
     player.shipPos = {-90.0, 28.0, -340.0};
-    player.shipRot = Quat::fromEuler(0.05f, 0.35f, -0.08f);
-    player.orbitYaw = -2.35f;
-    player.orbitPitch = 0.24f;
-    player.orbitDist = 175.0f;
+    player.shipRot = Quat::fromEuler(0.04f, -0.22f, -0.06f);
+    // orbitYaw=+0.62 places camera aft-starboard (+X,+Z) looking straight toward -X,-Z!
+    player.orbitYaw = 0.62f;
+    player.orbitPitch = 0.22f;
+    player.orbitDist = 178.0f;
     player.pgrid.radiatorGlow = 0.62f;
-    // Frame the colossal glowing red KH-1 Kestrel Hive & K-09 Monolith right in the forward battle vista!
     if (!world.stations.empty()) {
-        world.stations[0].pos = player.shipPos + Vec3d{-380.0, 120.0, -760.0};
-        world.stations[0].rot = Quat::fromEuler(0.32f, 0.55f, 0.22f);
+        world.stations[0].pos = player.shipPos + Vec3d{-360.0, 95.0, -820.0};
+        world.stations[0].rot = Quat::fromEuler(0.30f, 0.52f, 0.18f);
     }
     for (auto& sh : world.ships) {
         if (sh.archetype == ShipArchetype::Monolith) {
-            sh.pos = player.shipPos + Vec3d{145.0, 70.0, -420.0};
+            sh.pos = player.shipPos + Vec3d{-110.0, 38.0, -490.0};
             sh.rot = Quat::fromEuler(0.08f, -2.55f, 0.12f);
         }
     }
@@ -488,6 +488,25 @@ int main(int argc, char** argv) {
                     }
                 } else if (k == SDLK_f && !player.anyOverlayOpen()) {
                     input.interact = true;
+                } else if (k == SDLK_o && !player.anyOverlayOpen()) {
+                    player.pgrid.reactorOutputPct = (player.pgrid.reactorOutputPct > 110.0f) ? 100.0f : 130.0f;
+                    world.pushComms("P-GRID REACTOR", player.pgrid.reactorOutputPct > 110.0f
+                                    ? "OVERDRIVE ENGAGED (130%): Thrust & weapon recharge boosted — heat rising!"
+                                    : "Reactor output normalized to 100%.", {0.98f, 0.62f, 0.16f});
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_k && !player.anyOverlayOpen()) {
+                    player.pgrid.coolantTempK = std::max(270.0f, player.pgrid.coolantTempK - 140.0f);
+                    player.pgrid.heatSinkSaturation = std::max(0.0f, player.pgrid.heatSinkSaturation - 0.55f);
+                    world.spawnSparks(player.shipPos + Vec3d(player.shipRot.rotate({0, 2.5f, 4.0f})), {0.72f, 0.90f, 1.0f}, 24, 32.0f);
+                    world.pushComms("THERMAL CONTROL", "Forced emergency coolant vent complete (-140 K). Temporary IR plume spike.", {0.35f, 0.88f, 1.0f});
+                    audio.triggerRcs();
+                } else if (k == SDLK_h && !player.anyOverlayOpen()) {
+                    if (player.mode == PlayerMode::SurfaceRover) {
+                        player.surface.headlightsOn = !player.surface.headlightsOn;
+                    } else {
+                        player.pgrid.floodlightsOn = !player.pgrid.floodlightsOn;
+                    }
+                    audio.triggerSwitchClick();
                 } else if (k == SDLK_LEFTBRACKET) {
                     world.setaMultiplier = std::max(1.0f, world.setaMultiplier - 1.0f);
                 } else if (k == SDLK_RIGHTBRACKET) {
@@ -536,6 +555,24 @@ int main(int argc, char** argv) {
 
         bool fired = false, rcs = false, clicked = false;
         player.update(dt, input, world, fired, rcs, clicked);
+        if (player.pendingUiAction != 0) {
+            if (player.pendingUiAction == 1) {
+                player.loadout.mSlateOpen = false;
+                player.mapOpen = true;
+                tacMap.galaxyMapMode = false;
+                tacMap.rightPanelTab = 1; // MARKET
+            } else if (player.pendingUiAction == 2) {
+                player.mapOpen = false;
+                player.loadout.mSlateOpen = true;
+                player.loadout.mSlateTab = 3; // FACTIONS / LAW
+            } else if (player.pendingUiAction == 3) {
+                player.mapOpen = false;
+                player.loadout.mSlateOpen = true;
+                player.loadout.mSlateTab = 1; // MOD-18 BENCH
+            }
+            player.pendingUiAction = 0;
+            syncMouseCapture();
+        }
 
         float playerDmg = 0.0f, evaDmg = 0.0f;
         Vec3d activePlayerPos = (player.mode == PlayerMode::ZeroGEVA) ? player.evaPos : player.shipPos;
@@ -550,6 +587,12 @@ int main(int argc, char** argv) {
         audio.thrustLevel.store(player.thrustFactor);
         audio.isEvaVacuum.store(player.mode == PlayerMode::ZeroGEVA ? 1 : 0);
         audio.redAlert.store(player.pgrid.emergencyRedAlert ? 1 : 0);
+        audio.miningActive.store(player.miningLaserActive ? 1 : 0);
+        audio.weldingActive.store(player.arcTorchActive ? 1 : 0);
+        audio.slipActive.store(player.slipActive ? 1 : 0);
+        audio.roverMode.store(player.mode == PlayerMode::SurfaceRover ? 1 : 0);
+        audio.concourseMode.store(player.mode == PlayerMode::StationConcourse ? 1 : 0);
+        if (playerDmg > 1.0f || evaDmg > 1.0f) audio.triggerImpact();
         if (fired) audio.triggerWeapon();
         if (rcs) audio.triggerRcs();
         if (clicked) audio.triggerSwitchClick();

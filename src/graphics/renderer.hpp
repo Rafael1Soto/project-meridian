@@ -8,6 +8,7 @@
 #include "../sim/player.hpp"
 #include "../sim/world.hpp"
 #include "../ui/cockpit_mfd.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <png.h>
@@ -23,13 +24,13 @@ struct PointLightData {
 };
 
 // Complete Photorealistic HDR PBR OpenGL 3.3 Core Rendering Pipeline:
-// - 2048x2048 Hard-Vacuum Solar Shadow Map (space, Vespera-II lunar crater, & rover shadows!)
-// - Camera-Relative 32-bit Transforms from 64-bit Heliocentric Coordinates (Doc 08 §1.1)
-// - Cook-Torrance GGX PBR + Tangent Normal Maps + ORM + Emissive + Battle-Damage/Weld Layers
-// - Procedural Planetary Atmospheres, Craters, & Analytic Ring Shadows
-// - Real Depth-Buffer Screen-Space Ambient Occlusion (SSAO)
-// - Volumetric Vacuum Thruster Plumes, Mass-Driver Launches, Beams & Dust
-// - Dual-Pass HDR Bloom + ACES Filmic Tonemapping + Optical Post-Processing
+// - 4x MSAA HDR Renderbuffer FBO (with automatic non-MSAA fallback)
+// - 3072x3072 Hard-Vacuum Solar Shadow Map + 16-tap rotated Vogel PCF
+// - Camera-Relative 32-bit Transforms from 64-bit Heliocentric Coordinates
+// - Cook-Torrance GGX PBR + Procedural HDR IBL + Fdez-Aguera Multi-Scatter
+// - Normal-Oriented Horizon SSAO (GTAO) + 5x5 Bilateral Depth-Aware Blur
+// - 5-Tier Progressive HDR Bloom (Karis 13-tap downsample + 9-tap tent upsample)
+// - Radial Volumetric Crepuscular God-Rays + ACES Filmic + FXAA 3.11 + 35mm Grain
 class MeridianRenderer {
 public:
     int width = 1280;
@@ -41,25 +42,44 @@ public:
     GLuint progRing = 0;
     GLuint progSkybox = 0;
     GLuint progFx = 0;
-    GLuint progBloomExtract = 0;
-    GLuint progBloomBlur = 0;
+    GLuint progBloomDown = 0;
+    GLuint progBloomUp = 0;
     GLuint progSsao = 0;
+    GLuint progSsaoBlur = 0;
     GLuint progPost = 0;
+    GLuint progFxaa = 0;
 
-    static constexpr int SHADOW_RES = 2048;
+    static constexpr int SHADOW_RES = 3072;
+    static constexpr int BLOOM_MIPS = 5;
     GLuint shadowFbo = 0;
     GLuint shadowTex = 0;
 
-    // Main HDR Scene FBO (RGBA16F color + sampleable Depth24 texture for SSAO!)
+    // 4x MSAA HDR Scene Renderbuffer FBO
+    bool msaaEnabled = false;
+    GLuint hdrMsaaFbo = 0;
+    GLuint hdrMsaaColorRbo = 0;
+    GLuint hdrMsaaDepthRbo = 0;
+
+    // Resolved HDR Scene FBO (RGBA16F color + sampleable Depth24 texture)
     GLuint hdrFbo = 0;
     GLuint hdrColorTex = 0;
     GLuint hdrDepthTex = 0;
 
-    // Half-Res SSAO & Bloom Ping-Pong FBOs
+    // Half-Res SSAO + Bilateral Blur FBOs
     GLuint ssaoFbo = 0;
     GLuint ssaoTex = 0;
-    GLuint bloomFbo[2]{};
-    GLuint bloomTex[2]{};
+    GLuint ssaoBlurFbo = 0;
+    GLuint ssaoBlurTex = 0;
+
+    // 5-Tier Progressive Bloom Mip Chain
+    GLuint bloomMipFbo[BLOOM_MIPS]{};
+    GLuint bloomMipTex[BLOOM_MIPS]{};
+    int bloomMipW[BLOOM_MIPS]{};
+    int bloomMipH[BLOOM_MIPS]{};
+
+    // LDR FBO feeding FXAA 3.11
+    GLuint ldrFbo = 0;
+    GLuint ldrTex = 0;
 
     GLuint quadVao = 0;
     GLuint quadVbo = 0;
@@ -77,10 +97,12 @@ public:
         progRing = gl::compileProgram("Ring", shaders::RING_VS, shaders::RING_FS);
         progSkybox = gl::compileProgram("Skybox", shaders::SKYBOX_VS, shaders::SKYBOX_FS);
         progFx = gl::compileProgram("FX", shaders::FX_VS, shaders::FX_FS);
-        progBloomExtract = gl::compileProgram("BloomExtract", shaders::QUAD_VS, shaders::BLOOM_EXTRACT_FS);
-        progBloomBlur = gl::compileProgram("BloomBlur", shaders::QUAD_VS, shaders::BLOOM_BLUR_FS);
+        progBloomDown = gl::compileProgram("BloomDown", shaders::QUAD_VS, shaders::BLOOM_DOWNSAMPLE_FS);
+        progBloomUp = gl::compileProgram("BloomUp", shaders::QUAD_VS, shaders::BLOOM_UPSAMPLE_FS);
         progSsao = gl::compileProgram("SSAO", shaders::QUAD_VS, shaders::SSAO_FS);
+        progSsaoBlur = gl::compileProgram("SSAOBlur", shaders::QUAD_VS, shaders::SSAO_BLUR_FS);
         progPost = gl::compileProgram("Post", shaders::QUAD_VS, shaders::POST_FS);
+        progFxaa = gl::compileProgram("FXAA", shaders::QUAD_VS, shaders::FXAA_FS);
 
         const float quadVerts[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
         gl::fn.GenVertexArrays(1, &quadVao);
@@ -126,9 +148,11 @@ public:
                        : ((player.mode == PlayerMode::ZeroGEVA) ? 68.0f : 56.0f));
         float aspect = static_cast<float>(width) / std::max(1, height);
         float zNear = 0.08f, zFar = 350000.0f;
-        Mat4 proj = Mat4::perspective(fovDeg * DEG2RADf, aspect, zNear, zFar);
+        float fovRad = fovDeg * DEG2RADf;
+        Mat4 proj = Mat4::perspective(fovRad, aspect, zNear, zFar);
+        Mat4 invProj = invertPerspective(fovRad, aspect, zNear, zFar);
         Mat4 viewProj = proj * view;
-        Mat4 invViewProj = invertViewProjNoTranslation(camRot, fovDeg * DEG2RADf, aspect);
+        Mat4 invViewProj = invertViewProjNoTranslation(camRot, fovRad, aspect);
 
         Vec3 sunDir = world.getSunDirectionFrom(camWorld);
         Vec3 sunColor = world.activeStarColor * 4.35f;
@@ -145,16 +169,16 @@ public:
 
         Vec3 shipRel = (player.shipPos - camWorld).toFloat();
         float pScale = meshes.getShipVisualScale(player.shipType);
-        float shadowExtent = (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) ? (95.0f * pScale) : 320.0f;
-        Vec3 lightEye = shipRel + sunDir * (shadowExtent * 1.8f);
+        float shadowExtent = (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) ? (95.0f * pScale) : 340.0f;
+        Vec3 lightEye = shipRel + sunDir * (shadowExtent * 1.9f);
         Vec3 lightUp = (std::fabs(sunDir.y) < 0.9f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
-        Mat4 lightSpace = Mat4::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent, 1.0f, shadowExtent * 4.5f) *
+        Mat4 lightSpace = Mat4::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent, 1.0f, shadowExtent * 4.8f) *
                           Mat4::lookAt(lightEye, shipRel, lightUp);
 
         std::vector<PointLightData> lights;
         gatherPointLights(world, player, camWorld, timeSec, lights);
 
-        // PASS 1: 2048x2048 SOLAR SHADOW MAP
+        // PASS 1: 3072x3072 SOLAR SHADOW MAP
         beginShadowPass(lightSpace);
         if (player.mode == PlayerMode::ExternalOrbit || player.mode == PlayerMode::ZeroGEVA) {
             drawBundleShadow(meshes.getShipMesh(player.shipType), Mat4::trs(shipRel, player.shipRot, {pScale, pScale, pScale}));
@@ -174,11 +198,8 @@ public:
         }
         glCullFace(GL_BACK);
 
-        // PASS 2: MAIN HDR PBR SCENE PASS
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
-        glViewport(0, 0, width, height);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // PASS 2: MAIN MSAA HDR PBR SCENE PASS
+        beginScenePass(0.0f, 0.0f, 0.0f);
 
         drawSkybox(invViewProj, sunDir, sunColor, timeSec);
 
@@ -202,12 +223,22 @@ public:
         }
 
         // PBR Opaque Space Geometry
-        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, 0.0f);
+        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, {0, 0, 0}, 0.0f);
 
         for (const auto& st : world.stations) {
             Vec3d rel = st.pos - camWorld;
             if (rel.length() > 14000.0) continue;
             drawPbrBundle(pickStationMesh(st.stationKind), Mat4::trs(rel.toFloat(), st.rot, {1, 1, 1}), mfds, 0.35f, st.centrifugeAngle, 0.2f);
+        }
+        // Physicalized Comms Relay Buoy (can be hacked or destroyed!)
+        if (world.commsRelay.active) {
+            Vec3d rel = world.commsRelay.pos - camWorld;
+            if (rel.length() < 12000.0) {
+                float pulse = 0.4f + 0.6f * std::max(0.0f, std::sin(timeSec * 3.8f));
+                Vec3 beaconCol = world.galaxy.systems[world.galaxy.activeSystemId - 1].commsRelayIntact ? Vec3{0.25f, 0.88f, 1.0f} * pulse : Vec3{1.0f, 0.22f, 0.08f} * pulse;
+                drawPbrBundle(meshes.commsRelayBuoy, Mat4::trs(rel.toFloat(), Quat::fromEuler(0, timeSec * 0.14f, 0.12f), {1, 1, 1}),
+                              mfds, 0.4f, 0.0f, 0.3f, beaconCol);
+            }
         }
         for (const auto& ast : world.asteroids) {
             Vec3d rel = ast.pos - camWorld;
@@ -222,7 +253,6 @@ public:
             float pulse = 0.35f + 0.65f * std::max(0.0f, std::sin(der.beaconPhase));
             drawPbrBundle(meshes.derelictIndomitable, Mat4::trs(rel.toFloat(), der.rot, {1, 1, 1}), mfds, pulse, 0.0f, 0.9f, {0, 0, 0}, 0.78f, 0.25f);
         }
-        // EVA Hostile Units (K-04 Tick Drones & Driftborn Boarders!)
         for (const auto& eh : world.evaHostiles) {
             if (eh.destroyed) continue;
             Vec3d rel = eh.pos - camWorld;
@@ -251,20 +281,38 @@ public:
         // Walkable 1:1 Cockpit & P-Grid Corridor (cleared depth so cockpit never clips space)
         if (player.mode == PlayerMode::CockpitFlight || player.mode == PlayerMode::WalkInterior) {
             glClear(GL_DEPTH_BUFFER_BIT);
-            bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, 0.0f);
+            bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, {0, 0, 0}, 0.0f);
             drawPbrBundle(meshes.walkableCockpitAndInterior, Mat4::trs(shipRel, player.shipRot, {1, 1, 1}),
                           mfds, player.pgrid.radiatorGlow, 0.0f, 0.25f);
         }
 
-        float exposure = (player.mode == PlayerMode::WalkInterior) ? 1.48f : 1.18f;
-        float ssaoStr = (player.mode == PlayerMode::WalkInterior || player.mode == PlayerMode::CockpitFlight) ? 0.62f : 0.38f;
+        // Camera-attached 3D EVA Helmet Frame (gasket, brow lamps/LEDs, boom mic — depth-cleared near pass!)
+        if (player.mode == PlayerMode::ZeroGEVA && !meshes.evaHelmetFrame.parts.empty()) {
+            glClear(GL_DEPTH_BUFFER_BIT);
+            Mat4 helmetProj = Mat4::perspective(68.0f * DEG2RADf, aspect, 0.04f, 4.0f);
+            std::vector<PointLightData> helmetLights = {
+                {camRot.rotate({ 0.18f,  0.22f, -0.35f}), {1.4f, 1.3f, 1.2f}, 2.4f},
+                {camRot.rotate({-0.25f, -0.10f, -0.25f}), {0.9f, 0.72f, 0.45f}, 1.8f}
+            };
+            bindPbrGlobalUniforms(helmetProj * view, lightSpace, sunDir, sunColor * 0.5f, planetDir, planetCol, helmetLights, {0, 0, 0}, 0.0f);
+            drawPbrBundle(meshes.evaHelmetFrame, Mat4::trs({0, 0, 0}, camRot, {1, 1, 1}), mfds, 0.0f, 0.0f, 0.15f);
+        }
+
+        resolveSceneMsaa();
+
+        Vec2 sunUV{0.5f, 0.5f};
+        float sunVis = projectSunToUV(sunDir, viewProj, sunUV);
+        float godRayStr = (player.mode == PlayerMode::WalkInterior) ? 0.0f : (0.14f * sunVis);
+
+        float exposure = (player.mode == PlayerMode::WalkInterior) ? 1.46f : 1.18f;
+        float ssaoStr = (player.mode == PlayerMode::WalkInterior || player.mode == PlayerMode::CockpitFlight) ? 0.65f : 0.42f;
         int visorMode = (player.mode == PlayerMode::ZeroGEVA) ? 2 : ((player.mode == PlayerMode::CockpitFlight) ? 1 : 0);
         float dmgFlash = std::max(player.damageFlash, player.pgrid.emergencyRedAlert ? (0.28f + 0.18f * std::sin(timeSec * 5.0f)) : 0.0f);
         float warpFx = player.slipActive ? std::sin(player.slipProgress * PIf) : 0.0f;
-        finishPostProcess(zNear, zFar, exposure, 0.34f, ssaoStr, visorMode, dmgFlash, warpFx, timeSec);
+        finishPostProcess(invProj, zNear, zFar, exposure, 0.30f, ssaoStr, visorMode, dmgFlash, warpFx, sunUV, godRayStr, timeSec);
     }
 
-    // ==================== DEDICATED VESPERA-II SHACKLETON-4 SURFACE + ARV-6 ROVER RENDERER (Concept Art 05!) ====================
+    // ==================== DEDICATED MULTI-BIOME SURFACE + ARV-6 ROVER RENDERER ====================
     void renderSurfaceScene(const World& world, const PlayerState& player, const CockpitMfdRenderer& mfds, float timeSec) {
         Vec3d camWorld;
         Quat camRot;
@@ -274,11 +322,12 @@ public:
         Mat4 view = Mat4::lookAt({0, 0, 0}, camRot.forward(), camRot.up());
         float aspect = static_cast<float>(width) / std::max(1, height);
         float zNear = 0.15f, zFar = 180000.0f;
-        Mat4 proj = Mat4::perspective(56.0f * DEG2RADf, aspect, zNear, zFar);
+        float fovRad = 56.0f * DEG2RADf;
+        Mat4 proj = Mat4::perspective(fovRad, aspect, zNear, zFar);
+        Mat4 invProj = invertPerspective(fovRad, aspect, zNear, zFar);
         Mat4 viewProj = proj * view;
-        Mat4 invViewProj = invertViewProjNoTranslation(camRot, 56.0f * DEG2RADf, aspect);
+        Mat4 invViewProj = invertViewProjNoTranslation(camRot, fovRad, aspect);
 
-        // Biome-Driven Surface Lighting & Atmospheric Scattering (All 5 Biomes — Doc 21 §6!)
         const BiomeEnv bEnv = getBiomeEnv(player.surface.activeBiome);
         Vec3 sunDir = Vec3{0.62f, 0.34f, -0.70f}.normalized();
         Vec3 sunColor = world.activeStarColor * 4.45f;
@@ -290,10 +339,9 @@ public:
         Vec3 planetCol = bEnv.hazeColor * 1.45f;
 
         Vec3 focusRel = player.surface.roverPos - camF;
-        Mat4 lightSpace = Mat4::ortho(-120.0f, 120.0f, -120.0f, 120.0f, 1.0f, 520.0f) *
-                          Mat4::lookAt(focusRel + sunDir * 220.0f, focusRel, {0, 1, 0});
+        Mat4 lightSpace = Mat4::ortho(-125.0f, 125.0f, -125.0f, 125.0f, 1.0f, 540.0f) *
+                          Mat4::lookAt(focusRel + sunDir * 225.0f, focusRel, {0, 1, 0});
 
-        // Rover Pose & 6 Spinning Wheel Transforms
         Quat rRot = player.surface.getRoverOrientation();
         Vec3 roverRel = player.surface.roverPos - camF;
         Mat4 mRover = Mat4::trs(roverRel, rRot, {1, 1, 1});
@@ -303,7 +351,7 @@ public:
             {-1.72f, 0.82f,  2.35f}, { 1.72f, 0.82f,  2.35f}
         };
 
-        // PASS 1: SOLAR SHADOW MAP
+        // PASS 1: 3072x3072 SOLAR SHADOW MAP
         beginShadowPass(lightSpace);
         Mat4 mSurfOrigin = Mat4::translate(-camF);
         drawBundleShadow(meshes.vesperaTerrain, mSurfOrigin);
@@ -317,29 +365,27 @@ public:
         }
         glCullFace(GL_BACK);
 
-        // PASS 2: MAIN HDR PBR SCENE
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
-        glViewport(0, 0, width, height);
-        glClearColor(bEnv.skyZenithColor.x, bEnv.skyZenithColor.y, bEnv.skyZenithColor.z, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // PASS 2: MAIN MSAA HDR PBR SCENE
+        beginScenePass(bEnv.skyZenithColor.x, bEnv.skyZenithColor.y, bEnv.skyZenithColor.z);
 
         if (player.surface.activeBiome == PlanetaryBiome::AirlessRegolith ||
             player.surface.activeBiome == PlanetaryBiome::IrradiatedHulk) {
             drawSkybox(invViewProj, sunDir, sunColor, timeSec);
         }
 
-        // Colossal Banded Ringed Gas Giant looming dramatically over the horizon!
+        // Colossal Banded Ringed Gas Giant with DEDICATED SUNLIT PHASE ANGLE so it gleams over Shackleton Rim!
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_CULL_FACE);
         Vec3 giantCenter = Vec3{4200.0f, 16800.0f, -44000.0f};
         Vec3 giantTilt = Vec3{-0.22f, 0.94f, 0.25f}.normalized();
+        Vec3 planetSunDir = Vec3{0.75f, 0.35f, 0.55f}.normalized();
         int skyBodyType = (player.surface.activeBiome == PlanetaryBiome::CryoIceGeyser) ? 4 : 3;
-        drawPlanetBody(skyBodyType, giantCenter, 12800.0f, 0.65f + timeSec * 0.002f, true, giantTilt, 1.32f, 2.22f, viewProj, sunDir, sunColor, timeSec);
-        drawPlanetRing(giantCenter, 12800.0f, giantTilt, 1.32f, 2.22f, {0.86f, 0.76f, 0.58f}, viewProj, sunDir, sunColor);
+        drawPlanetBody(skyBodyType, giantCenter, 12800.0f, 0.65f + timeSec * 0.002f, true, giantTilt, 1.32f, 2.22f, viewProj, planetSunDir, sunColor * 1.1f, timeSec);
+        drawPlanetRing(giantCenter, 12800.0f, giantTilt, 1.32f, 2.22f, {0.88f, 0.78f, 0.60f}, viewProj, planetSunDir, sunColor * 1.1f);
 
         std::vector<PointLightData> lights;
         if (player.surface.headlightsOn) {
-            lights.push_back({roverRel + rRot.rotate({0, 1.6f, -4.6f}), {9.0f, 8.2f, 6.6f}, 42.0f});
+            lights.push_back({roverRel + rRot.rotate({0, 1.6f, -4.6f}), {9.5f, 8.6f, 6.8f}, 44.0f});
         }
         lights.push_back({Vec3{46.0f, SurfaceState::sampleHeight(46.0f, -32.0f) + 15.0f, -32.0f} - camF, {18.0f, 15.0f, 11.0f}, 95.0f});
         if (player.surface.podLaunching) {
@@ -349,30 +395,25 @@ public:
         float hazeAmount = (player.surface.activeBiome == PlanetaryBiome::VolcanicSulfur) ? 0.85f
                          : ((player.surface.activeBiome == PlanetaryBiome::CryoIceGeyser) ? 0.65f
                          : ((player.surface.activeBiome == PlanetaryBiome::HighlandBio) ? 0.55f : 0.42f));
-        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, hazeAmount);
+        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, bEnv.hazeColor, hazeAmount);
 
-        // Multi-Biome Terrain & Outpost
-        drawPbrBundle(meshes.vesperaTerrain, mSurfOrigin, mfds, 0.0f, 0.0f, 0.3f);
+        drawPbrBundle(meshes.vesperaTerrain, mSurfOrigin, mfds, 0.0f, 0.0f, 0.3f, {0, 0, 0}, 0.0f, 0.0f, &bEnv.terrainTint);
         drawPbrBundle(meshes.shackleton4Outpost, mSurfOrigin, mfds, 0.0f, 0.0f, 0.25f);
 
-        // Landed Player Ship sitting on Pad Apron (18, -12)
         Vec3 padPos{18.0f, SurfaceState::sampleHeight(18.0f, -12.0f) + 3.2f, -12.0f};
         float pSc = std::min(1.0f, meshes.getShipVisualScale(player.shipType) * 0.72f);
         drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(padPos - camF, Quat::fromEuler(0, 0.9f, 0), {pSc, pSc, pSc}),
                       mfds, 0.18f, 0.0f, 0.35f, {0, 0, 0}, player.hullDamageVisual, player.hullWeldVisual);
 
-        // 2 Foreground EVA Engineers servicing the solar arrays (matching Concept Art 05!)
         Vec3 eng1{-4.2f, SurfaceState::sampleHeight(-4.2f, 10.5f), 10.5f};
         Vec3 eng2{-0.2f, SurfaceState::sampleHeight(-0.2f, 10.0f), 10.0f};
         drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(eng1 - camF, Quat::fromEuler(0, 2.8f, 0), {1.0f, 1.0f, 1.0f}), mfds, 0, 0, 0.2f);
         drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(eng2 - camF, Quat::fromEuler(0, -2.5f, 0), {1.0f, 1.0f, 1.0f}), mfds, 0, 0, 0.2f);
 
-        // Downed VHI Telemetry Drone Beacon
         if (!player.surface.droneRecovered) {
             drawPbrBundle(meshes.shipMantis, Mat4::trs(player.surface.dronePos - camF, Quat::fromEuler(0.35f, 0.7f, 0.5f), {0.28f, 0.28f, 0.28f}), mfds, 0.5f, 0, 0.8f);
         }
 
-        // Playable ARV-6 "Pathfinder" 6-Wheel Rover + 6 Spinning Chevron Wheels!
         drawPbrBundle(meshes.arv6RoverBody, mRover, mfds, 0.0f, 0.0f, 0.3f);
         for (int w = 0; w < 6; ++w) {
             Quat qSteer = (w < 2) ? Quat::fromAxisAngle({0, 1, 0}, -player.surface.steerAngle) : Quat::identity();
@@ -381,21 +422,21 @@ public:
             drawPbrBundle(meshes.arv6RoverWheel, mW, mfds, 0.0f, 0.0f, 0.35f);
         }
 
-        // Launching 16-SCU Mass-Driver Ore Pod + Glowing Exhaust Trail!
         Vec3 railDir = (SurfaceState::massDriverEnd() - SurfaceState::massDriverStart()).normalized();
         Quat podRot = Quat::lookRotation(railDir, {0, 1, 0});
         drawPbrBundle(meshes.massDriverPod, Mat4::trs(player.surface.podPos - camF, podRot, {1, 1, 1}), mfds, 1.0f, 0.0f, 0.1f);
 
-        // Additive Plume behind launching Mass-Driver Pod!
+        // Additive FX: Mass-Driver Plume + Rover Wheel Regolith Dust Puffs
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        gl::fn.UseProgram(progFx);
+        gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uViewProj"), 1, GL_FALSE, viewProj.data());
+        gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uCamPos"), 0, 0, 0);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uTime"), timeSec);
+
         if (player.surface.podLaunching) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-            glDepthMask(GL_FALSE);
-            glDisable(GL_CULL_FACE);
-            gl::fn.UseProgram(progFx);
-            gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uViewProj"), 1, GL_FALSE, viewProj.data());
-            gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uCamPos"), 0, 0, 0);
-            gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uTime"), timeSec);
             Mat4 mPlume = Mat4::trs((player.surface.podPos - railDir * 4.5f) - camF, podRot, {3.8f, 3.8f, 44.0f});
             gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uModel"), 1, GL_FALSE, mPlume.data());
             gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uColor"), 0.55f, 0.84f, 1.0f);
@@ -403,16 +444,42 @@ public:
             gl::fn.Uniform1i(gl::fn.GetUniformLocation(progFx, "uMode"), 0);
             gl::fn.BindVertexArray(meshes.plumeCone.vao);
             glDrawElements(GL_TRIANGLES, meshes.plumeCone.indexCount, GL_UNSIGNED_INT, nullptr);
-            glDepthMask(GL_TRUE);
-            glDisable(GL_BLEND);
-            glEnable(GL_CULL_FACE);
         }
 
-        finishPostProcess(zNear, zFar, 1.15f, 0.36f, 0.58f, 0, 0.0f, 0.0f, timeSec);
+        // Subtle sunlit rooster-tail dust behind moving rover wheels
+        float speedAbs = std::fabs(player.surface.roverSpeed);
+        if (speedAbs > 1.2f) {
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            float dustScale = clamp(speedAbs / 14.0f, 0.25f, 1.0f);
+            for (int w = 2; w < 6; ++w) {
+                for (int p = 0; p < 3; ++p) {
+                    float t = std::fmod(timeSec * 2.2f + p * 0.33f + w * 0.17f, 1.0f);
+                    Vec3 wp = roverRel + rRot.rotate(wheelLocal[w] + Vec3{0, -0.35f + t * 1.15f, 0.6f + t * 3.8f});
+                    float sz = (0.55f + t * 1.45f) * dustScale;
+                    Mat4 mD = Mat4::trs(wp, Quat::identity(), {sz, sz, sz});
+                    gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uModel"), 1, GL_FALSE, mD.data());
+                    gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uColor"), bEnv.terrainTint.x * 0.72f, bEnv.terrainTint.y * 0.68f, bEnv.terrainTint.z * 0.64f);
+                    gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uIntensity"), (1.0f - t) * 0.45f * dustScale);
+                    gl::fn.Uniform1i(gl::fn.GetUniformLocation(progFx, "uMode"), 3);
+                    gl::fn.BindVertexArray(meshes.planetSphere.vao);
+                    glDrawElements(GL_TRIANGLES, meshes.planetSphere.indexCount, GL_UNSIGNED_INT, nullptr);
+                }
+            }
+        }
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glEnable(GL_CULL_FACE);
+
+        resolveSceneMsaa();
+
+        Vec2 sunUV{0.5f, 0.5f};
+        float sunVis = projectSunToUV(sunDir, viewProj, sunUV);
+        finishPostProcess(invProj, zNear, zFar, 1.16f, 0.32f, 0.56f, 0, 0.0f, 0.0f, sunUV, 0.22f * sunVis, timeSec);
     }
 
-    // ==================== WALKABLE PORT VESPER CONCOURSE, DRYDOCK & THE BURNOUT (Concept Art 12!) ====================
+    // ==================== WALKABLE PORT VESPER CONCOURSE, DRYDOCK & THE BURNOUT ====================
     void renderConcourseScene(const World& world, const PlayerState& player, const CockpitMfdRenderer& mfds, float timeSec) {
+        (void)world;
         Vec3d camWorld;
         Quat camRot;
         player.getCameraPose(camWorld, camRot);
@@ -421,76 +488,109 @@ public:
         Mat4 view = Mat4::lookAt({0, 0, 0}, camRot.forward(), camRot.up());
         float aspect = static_cast<float>(width) / std::max(1, height);
         float zNear = 0.08f, zFar = 160000.0f;
-        Mat4 proj = Mat4::perspective(68.0f * DEG2RADf, aspect, zNear, zFar);
+        float fovRad = 68.0f * DEG2RADf;
+        Mat4 proj = Mat4::perspective(fovRad, aspect, zNear, zFar);
+        Mat4 invProj = invertPerspective(fovRad, aspect, zNear, zFar);
         Mat4 viewProj = proj * view;
-        Mat4 invViewProj = invertViewProjNoTranslation(camRot, 68.0f * DEG2RADf, aspect);
+        Mat4 invViewProj = invertViewProjNoTranslation(camRot, fovRad, aspect);
 
-        // Warm Sunlight streaming through the colossal left panoramic Drydock Window!
+        // Warm Sunlight streaming through the open left Drydock window ribs onto the floor & tram!
         Vec3 sunDir = Vec3{-0.78f, 0.42f, -0.46f}.normalized();
-        Vec3 sunColor = {4.4f, 3.95f, 3.25f};
+        Vec3 sunColor = {4.6f, 4.05f, 3.25f};
         Vec3 planetDir = Vec3{-0.65f, -0.72f, -0.22f}.normalized();
         Vec3 planetCol = {0.42f, 0.46f, 0.54f};
 
-        Mat4 lightSpace = Mat4::ortho(-50.0f, 50.0f, -50.0f, 50.0f, 1.0f, 200.0f) *
-                          Mat4::lookAt(sunDir * 85.0f, {0, 0, 0}, {0, 1, 0});
+        Mat4 lightSpace = Mat4::ortho(-48.0f, 48.0f, -48.0f, 48.0f, 1.0f, 200.0f) *
+                          Mat4::lookAt(sunDir * 85.0f - camF, Vec3{0, 2.0f, -2.0f} - camF, {0, 1, 0});
 
-        // Shadow pass for exterior drydock ship & concourse arches
-        beginShadowPass(lightSpace);
+        Mat4 mOrigin = Mat4::translate(-camF);
         Vec3 berthPos{-34.0f, 4.5f, -4.0f};
+        Mat4 mTram = Mat4::trs(Vec3{0.0f, -1.15f, player.concourse.tramZ} - camF, Quat::identity(), {1, 1, 1});
+
+        // Shadow pass: exterior drydock ship + concourse window ribs + tram!
+        beginShadowPass(lightSpace);
+        drawBundleShadow(meshes.portVesperConcourse, mOrigin, 0.0f, true);
+        drawBundleShadow(meshes.magLevTram, mTram, 0.0f, true);
         drawBundleShadow(meshes.getShipMesh(player.shipType), Mat4::trs(berthPos - camF, Quat::fromEuler(0.05f, 1.55f, 0.0f), {1.15f, 1.15f, 1.15f}));
         glCullFace(GL_BACK);
 
-        // MAIN HDR PASS
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
-        glViewport(0, 0, width, height);
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // MAIN MSAA HDR PASS
+        beginScenePass(0, 0, 0);
 
         drawSkybox(invViewProj, sunDir, sunColor, timeSec);
 
-        // Vespera-II's Cratered Lunar Horizon visible right beneath the Drydock Gantry outside the panoramic window!
+        // Vespera-II's Cratered Lunar Horizon visible outside the panoramic Drydock window
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_CULL_FACE);
         drawPlanetBody(2, Vec3{-2400.0f, -19800.0f, -8000.0f}, 18200.0f, 0.4f, false, {0, 1, 0}, 1.3f, 1.8f, viewProj, sunDir, sunColor, timeSec);
 
-        // Dynamic Concourse Interior Lighting: Warm Solar Light-Pipes, Emerald Hydroponic Grow-Lights, Amber Burnout Cantina, Drydock Welding Arc!
         std::vector<PointLightData> lights = {
-            {Vec3{-0.5f, 8.2f, 12.0f} - camF, {9.5f, 8.4f, 6.4f}, 28.0f},
-            {Vec3{-0.5f, 8.2f, -4.0f} - camF, {9.5f, 8.4f, 6.4f}, 28.0f},
-            {Vec3{-0.5f, 8.2f, -18.0f} - camF, {8.5f, 7.6f, 5.8f}, 28.0f},
-            {Vec3{ 7.2f, 5.0f, -6.0f} - camF, {5.5f, 9.2f, 5.0f}, 22.0f},  // Hydroponic grow-light bounce!
-            {Vec3{ 6.8f, 2.8f, 10.5f} - camF, {10.5f, 6.2f, 2.2f}, 18.0f}, // The Burnout warm amber tavern glow!
-            {Vec3{-28.0f, 6.0f, -4.0f} - camF, {7.0f, 11.0f, 16.0f}, 45.0f} // Berth 01 blue-white welding arc!
+            {Vec3{-0.5f, 8.2f, 12.0f} - camF, {9.8f, 8.6f, 6.4f}, 28.0f},
+            {Vec3{-0.5f, 8.2f, -4.0f} - camF, {9.8f, 8.6f, 6.4f}, 28.0f},
+            {Vec3{-0.5f, 8.2f, -18.0f} - camF, {8.8f, 7.8f, 5.8f}, 28.0f},
+            {Vec3{ 7.2f, 5.0f, -6.0f} - camF, {5.5f, 9.6f, 5.0f}, 22.0f},  // Hydroponic grow-light bounce
+            {Vec3{ 6.8f, 2.8f, 10.5f} - camF, {11.0f, 6.4f, 2.2f}, 19.0f}, // The Burnout warm amber glow
+            {Vec3{-28.0f, 6.0f, -4.0f} - camF, {8.0f, 12.5f, 18.0f}, 48.0f} // Berth 01 blue-white welding arc
         };
 
-        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, 0.0f);
+        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, {0, 0, 0}, 0.0f);
 
-        // 1. Exterior Berth 01 Drydock Gantry + Your Gleaming Docked Gold-Kapton Ship outside the panoramic left window!
         drawPbrBundle(meshes.drydockGantry, Mat4::trs(berthPos - camF, Quat::identity(), {1, 1, 1}), mfds, 0.0f, 0.0f, 0.35f);
         drawPbrBundle(meshes.getShipMesh(player.shipType),
                       Mat4::trs(berthPos - camF, Quat::fromEuler(0.06f, 1.52f, 0.04f), {1.15f, 1.15f, 1.15f}),
                       mfds, 0.25f, 0.0f, 0.35f, {0, 0, 0}, player.hullDamageVisual, player.hullWeldVisual);
 
-        // 2. Monumental Vaulted Port Vesper Concourse, Hydroponics, Split-Flap Departure Board & The Burnout Cantina!
-        Mat4 mOrigin = Mat4::translate(-camF);
         drawPbrBundle(meshes.portVesperConcourse, mOrigin, mfds, 0.0f, 0.0f, 0.25f);
+        drawPbrBundle(meshes.magLevTram, mTram, mfds, 0.0f, 0.0f, 0.2f);
 
-        // 3. Animated Mag-Lev Spine Tram Car gliding down the central rails!
-        drawPbrBundle(meshes.magLevTram, Mat4::trs(Vec3{0.0f, -1.15f, player.concourse.tramZ} - camF, Quat::identity(), {1, 1, 1}), mfds, 0.0f, 0.0f, 0.2f);
-
-        // 4. Hireable NPC Crew Specialists in The Burnout Cantina & Concourse + Dockworkers overlooking Berth 01!
         for (const auto& c : player.concourse.crew) {
             drawPbrBundle(meshes.npcCrewFigure,
                           Mat4::trs(c.stationPos - camF, Quat::fromEuler(0, c.facingYaw, 0), {1, 1, 1}),
                           mfds, 0, 0, 0.2f);
         }
-        // Ambient dockworkers gazing out the Drydock Viewing Gallery
         const Vec3 dockers[3] = {{-7.8f, 0.0f, 8.0f}, {-8.0f, 0.0f, -2.5f}, {-7.6f, 0.0f, -11.0f}};
         for (const auto& dp : dockers) {
             drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(dp - camF, Quat::fromEuler(0, 1.55f, 0), {1, 1, 1}), mfds, 0, 0, 0.2f);
         }
 
-        finishPostProcess(zNear, zFar, 1.32f, 0.36f, 0.65f, 0, 0.0f, 0.0f, timeSec);
+        // Berth 01 animated blue-white arc-welding sparks outside left Drydock window
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        gl::fn.UseProgram(progFx);
+        gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uViewProj"), 1, GL_FALSE, viewProj.data());
+        gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uCamPos"), 0, 0, 0);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uTime"), timeSec);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progFx, "uMode"), 1);
+        float arcPulse = 0.5f + 0.5f * std::sin(timeSec * 31.0f);
+        Vec3 weldOrig = Vec3{-28.0f, 6.2f, -4.0f} - camF;
+        for (int i = 0; i < 14; ++i) {
+            float t = std::fmod(timeSec * 1.9f + i * 0.13f, 1.0f);
+            float ang = i * 2.3999f;
+            Vec3 sp = weldOrig + Vec3{std::cos(ang) * t * 3.8f, (0.4f - t * 1.2f) * 3.2f, std::sin(ang) * t * 3.8f};
+            float sz = (0.09f + 0.14f * (1.0f - t)) * (0.6f + 0.8f * arcPulse);
+            Mat4 mSp = Mat4::trs(sp, Quat::identity(), {sz, sz * 2.4f, sz});
+            gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uModel"), 1, GL_FALSE, mSp.data());
+            gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uColor"), 0.55f, 0.86f, 1.0f);
+            gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uIntensity"), 6.5f * (1.0f - t));
+            gl::fn.BindVertexArray(meshes.unitCube.vao);
+            glDrawElements(GL_TRIANGLES, meshes.unitCube.indexCount, GL_UNSIGNED_INT, nullptr);
+        }
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glEnable(GL_CULL_FACE);
+
+        resolveSceneMsaa();
+
+        // Diagonal volumetric sun shafts from left panoramic Drydock window
+        Vec2 winSunUV{0.10f, 0.72f};
+        float sunVis = projectSunToUV(sunDir, viewProj, winSunUV);
+        if (sunVis < 0.2f) {
+            winSunUV = {0.06f, 0.74f};
+            sunVis = 0.85f;
+        }
+        finishPostProcess(invProj, zNear, zFar, 1.32f, 0.32f, 0.64f, 0, 0.0f, 0.0f, winSunUV, 0.32f * sunVis, timeSec);
     }
 
     bool saveScreenshotPNG(const std::string& path) const {
@@ -524,6 +624,47 @@ public:
     }
 
 private:
+    static Mat4 invertPerspective(float fovY, float aspect, float zNear, float zFar) {
+        float f = 1.0f / std::tan(fovY * 0.5f);
+        Mat4 inv;
+        for (int i = 0; i < 16; ++i) inv.m[i] = 0.0f;
+        inv.m[0] = aspect / f;
+        inv.m[5] = 1.0f / f;
+        inv.m[11] = (zNear - zFar) / (2.0f * zFar * zNear);
+        inv.m[14] = -1.0f;
+        inv.m[15] = (zNear + zFar) / (2.0f * zFar * zNear);
+        return inv;
+    }
+
+    static float projectSunToUV(const Vec3& sunDir, const Mat4& viewProj, Vec2& outUV) {
+        Vec3 p = sunDir * 1000.0f;
+        float cx = viewProj.m[0] * p.x + viewProj.m[4] * p.y + viewProj.m[8]  * p.z + viewProj.m[12];
+        float cy = viewProj.m[1] * p.x + viewProj.m[5] * p.y + viewProj.m[9]  * p.z + viewProj.m[13];
+        float cw = viewProj.m[3] * p.x + viewProj.m[7] * p.y + viewProj.m[11] * p.z + viewProj.m[15];
+        if (cw <= 0.05f) return 0.0f;
+        outUV = {(cx / cw) * 0.5f + 0.5f, (cy / cw) * 0.5f + 0.5f};
+        float dx = std::max(0.0f, std::fabs(outUV.x - 0.5f) - 0.5f);
+        float dy = std::max(0.0f, std::fabs(outUV.y - 0.5f) - 0.5f);
+        float distOff = std::sqrt(dx * dx + dy * dy);
+        return clamp(1.0f - distOff * 1.4f, 0.0f, 1.0f);
+    }
+
+    void beginScenePass(float r, float g, float b) const {
+        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, msaaEnabled ? hdrMsaaFbo : hdrFbo);
+        glViewport(0, 0, width, height);
+        glClearColor(r, g, b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+
+    void resolveSceneMsaa() const {
+        if (!msaaEnabled || !gl::fn.BlitFramebuffer) return;
+        gl::fn.BindFramebuffer(GL_READ_FRAMEBUFFER, hdrMsaaFbo);
+        gl::fn.BindFramebuffer(GL_DRAW_FRAMEBUFFER, hdrFbo);
+        gl::fn.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl::fn.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
+    }
+
     void initShadowFbo() {
         gl::fn.GenFramebuffers(1, &shadowFbo);
         glGenTextures(1, &shadowTex);
@@ -544,6 +685,28 @@ private:
     }
 
     void initHdrAndBloomFbos(int w, int h) {
+        if (hdrMsaaFbo) gl::fn.DeleteFramebuffers(1, &hdrMsaaFbo);
+        if (hdrMsaaColorRbo) gl::fn.DeleteRenderbuffers(1, &hdrMsaaColorRbo);
+        if (hdrMsaaDepthRbo) gl::fn.DeleteRenderbuffers(1, &hdrMsaaDepthRbo);
+        hdrMsaaFbo = hdrMsaaColorRbo = hdrMsaaDepthRbo = 0;
+        msaaEnabled = false;
+
+        // 4x MSAA HDR Renderbuffer FBO (falls back automatically if unsupported)
+        if (gl::fn.RenderbufferStorageMultisample && gl::fn.BlitFramebuffer) {
+            gl::fn.GenFramebuffers(1, &hdrMsaaFbo);
+            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, hdrMsaaFbo);
+            gl::fn.GenRenderbuffers(1, &hdrMsaaColorRbo);
+            gl::fn.BindRenderbuffer(GL_RENDERBUFFER, hdrMsaaColorRbo);
+            gl::fn.RenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA16F, w, h);
+            gl::fn.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, hdrMsaaColorRbo);
+            gl::fn.GenRenderbuffers(1, &hdrMsaaDepthRbo);
+            gl::fn.BindRenderbuffer(GL_RENDERBUFFER, hdrMsaaDepthRbo);
+            gl::fn.RenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_DEPTH_COMPONENT24, w, h);
+            gl::fn.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, hdrMsaaDepthRbo);
+            msaaEnabled = (gl::fn.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        }
+
+        // Resolved HDR Scene FBO
         if (hdrFbo) gl::fn.DeleteFramebuffers(1, &hdrFbo);
         if (hdrColorTex) glDeleteTextures(1, &hdrColorTex);
         if (hdrDepthTex) glDeleteTextures(1, &hdrDepthTex);
@@ -560,7 +723,6 @@ private:
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         gl::fn.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdrColorTex, 0);
 
-        // Sampleable Depth24 Texture (enables real Depth-Buffer SSAO!)
         glGenTextures(1, &hdrDepthTex);
         glBindTexture(GL_TEXTURE_2D, hdrDepthTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
@@ -570,36 +732,39 @@ private:
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         gl::fn.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, hdrDepthTex, 0);
 
+        // Half-Res SSAO + Bilateral Blur FBOs
         int bw = std::max(1, w / 2), bh = std::max(1, h / 2);
-        // SSAO FBO
-        if (ssaoFbo) gl::fn.DeleteFramebuffers(1, &ssaoFbo);
-        if (ssaoTex) glDeleteTextures(1, &ssaoTex);
-        gl::fn.GenFramebuffers(1, &ssaoFbo);
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, ssaoFbo);
-        glGenTextures(1, &ssaoTex);
-        glBindTexture(GL_TEXTURE_2D, ssaoTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl::fn.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoTex, 0);
-
-        // Bloom Ping-Pong FBOs
-        for (int i = 0; i < 2; ++i) {
-            if (bloomFbo[i]) gl::fn.DeleteFramebuffers(1, &bloomFbo[i]);
-            if (bloomTex[i]) glDeleteTextures(1, &bloomTex[i]);
-            gl::fn.GenFramebuffers(1, &bloomFbo[i]);
-            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[i]);
-            glGenTextures(1, &bloomTex[i]);
-            glBindTexture(GL_TEXTURE_2D, bloomTex[i]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, bw, bh, 0, GL_RGBA, GL_FLOAT, nullptr);
+        auto allocColorFbo = [](GLuint& fbo, GLuint& tex, GLenum internalFmt, GLenum fmt, GLenum type, int fw, int fh) {
+            if (fbo) gl::fn.DeleteFramebuffers(1, &fbo);
+            if (tex) glDeleteTextures(1, &tex);
+            gl::fn.GenFramebuffers(1, &fbo);
+            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, fw, fh, 0, fmt, type, nullptr);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            gl::fn.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bloomTex[i], 0);
+            gl::fn.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        };
+
+        allocColorFbo(ssaoFbo, ssaoTex, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, bw, bh);
+        allocColorFbo(ssaoBlurFbo, ssaoBlurTex, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, bw, bh);
+
+        // 5-Tier Progressive HDR Bloom Mip Chain
+        int mw = bw, mh = bh;
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            bloomMipW[i] = std::max(1, mw);
+            bloomMipH[i] = std::max(1, mh);
+            allocColorFbo(bloomMipFbo[i], bloomMipTex[i], GL_RGBA16F, GL_RGBA, GL_FLOAT, bloomMipW[i], bloomMipH[i]);
+            mw = std::max(1, mw / 2);
+            mh = std::max(1, mh / 2);
         }
+
+        // LDR FBO for FXAA 3.11
+        allocColorFbo(ldrFbo, ldrTex, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
+
         gl::fn.BindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
@@ -614,9 +779,10 @@ private:
         gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progShadow, "uLightSpace"), 1, GL_FALSE, lightSpace.data());
     }
 
-    void drawBundleShadow(const MeshBundle& b, const Mat4& model, float centAng = 0.0f) const {
+    void drawBundleShadow(const MeshBundle& b, const Mat4& model, float centAng = 0.0f, bool skipGlass = false) const {
         for (const auto& p : b.parts) {
             if (p.mfdSlot >= 0) continue;
+            if (skipGlass && p.material == MaterialId::GlassCanopy) continue;
             Mat4 m = model;
             if (p.animGroup == 1) m = model * Mat4::fromQuat(Quat::fromAxisAngle({1, 0, 0}, centAng));
             else if (p.animGroup == 2) m = model * Mat4::fromQuat(Quat::fromAxisAngle({1, 0, 0}, -centAng * 0.85f));
@@ -692,8 +858,8 @@ private:
         glEnable(GL_CULL_FACE);
     }
 
-    void finishPostProcess(float zNear, float zFar, float exposure, float bloomStr, float ssaoStr,
-                           int visorMode, float dmgFlash, float warpFx, float timeSec) const {
+    void finishPostProcess(const Mat4& invProj, float zNear, float zFar, float exposure, float bloomStr, float ssaoStr,
+                           int visorMode, float dmgFlash, float warpFx, const Vec2& sunUV, float godRayStr, float timeSec) const {
         int bw = std::max(1, width / 2);
         int bh = std::max(1, height / 2);
         glDisable(GL_DEPTH_TEST);
@@ -701,54 +867,82 @@ private:
         glDisable(GL_BLEND);
         gl::fn.BindVertexArray(quadVao);
 
-        // PASS 3A: REAL DEPTH-BUFFER SSAO
+        // PASS 3A: Normal-Oriented Horizon SSAO (GTAO-style)
         gl::fn.BindFramebuffer(GL_FRAMEBUFFER, ssaoFbo);
         glViewport(0, 0, bw, bh);
         gl::fn.UseProgram(progSsao);
         gl::fn.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, hdrDepthTex);
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progSsao, "uDepthTex"), 0);
+        gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progSsao, "uInvProj"), 1, GL_FALSE, invProj.data());
         gl::fn.Uniform2f(gl::fn.GetUniformLocation(progSsao, "uTexelSize"), 1.0f / width, 1.0f / height);
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uNear"), zNear);
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uFar"), zFar);
-        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uRadius"), 14.0f);
-        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uStrength"), 0.85f);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uRadius"), 12.0f);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsao, "uStrength"), 0.88f);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        // PASS 3B: HDR BLOOM EXTRACT + 4-PASS GAUSSIAN BLUR
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[0]);
+        // PASS 3B: 5x5 Edge-Preserving Bilateral Depth-Aware SSAO Blur
+        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFbo);
         glViewport(0, 0, bw, bh);
-        gl::fn.UseProgram(progBloomExtract);
+        gl::fn.UseProgram(progSsaoBlur);
         gl::fn.ActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, hdrColorTex);
-        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progBloomExtract, "uSceneTex"), 0);
-        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progBloomExtract, "uThreshold"), 1.05f);
+        glBindTexture(GL_TEXTURE_2D, ssaoTex);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progSsaoBlur, "uSsaoTex"), 0);
+        gl::fn.ActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, hdrDepthTex);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progSsaoBlur, "uDepthTex"), 1);
+        gl::fn.Uniform2f(gl::fn.GetUniformLocation(progSsaoBlur, "uTexelSize"), 1.0f / bw, 1.0f / bh);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsaoBlur, "uNear"), zNear);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progSsaoBlur, "uFar"), zFar);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        gl::fn.UseProgram(progBloomBlur);
-        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progBloomBlur, "uImage"), 0);
-        for (int pass = 0; pass < 4; ++pass) {
-            int src = pass % 2;
-            int dst = 1 - src;
-            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, bloomFbo[dst]);
-            glBindTexture(GL_TEXTURE_2D, bloomTex[src]);
-            if (pass % 2 == 0) gl::fn.Uniform2f(gl::fn.GetUniformLocation(progBloomBlur, "uDirection"), 1.0f / bw, 0.0f);
-            else gl::fn.Uniform2f(gl::fn.GetUniformLocation(progBloomBlur, "uDirection"), 0.0f, 1.0f / bh);
+        // PASS 3C: 5-Tier Progressive HDR Bloom Downsample (Karis-weighted mip 0)
+        gl::fn.UseProgram(progBloomDown);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progBloomDown, "uSrcTex"), 0);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progBloomDown, "uThreshold"), 1.08f);
+        GLuint srcTex = hdrColorTex;
+        int srcW = width, srcH = height;
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, bloomMipFbo[i]);
+            glViewport(0, 0, bloomMipW[i], bloomMipH[i]);
+            gl::fn.ActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, srcTex);
+            gl::fn.Uniform2f(gl::fn.GetUniformLocation(progBloomDown, "uTexelSize"), 1.0f / srcW, 1.0f / srcH);
+            gl::fn.Uniform1i(gl::fn.GetUniformLocation(progBloomDown, "uFirstPass"), i == 0 ? 1 : 0);
             glDrawArrays(GL_TRIANGLES, 0, 6);
+            srcTex = bloomMipTex[i];
+            srcW = bloomMipW[i];
+            srcH = bloomMipH[i];
         }
 
-        // PASS 4: ACES FILMIC TONEMAPPING + SSAO + BLOOM + OPTICAL POST
-        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        // PASS 3D: Progressive 9-Tap Tent Filter Additive Upsample
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        gl::fn.UseProgram(progBloomUp);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progBloomUp, "uSrcTex"), 0);
+        for (int i = BLOOM_MIPS - 1; i > 0; --i) {
+            gl::fn.BindFramebuffer(GL_FRAMEBUFFER, bloomMipFbo[i - 1]);
+            glViewport(0, 0, bloomMipW[i - 1], bloomMipH[i - 1]);
+            gl::fn.ActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, bloomMipTex[i]);
+            gl::fn.Uniform2f(gl::fn.GetUniformLocation(progBloomUp, "uFilterRadius"), 1.35f / bloomMipW[i], 1.35f / bloomMipH[i]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        glDisable(GL_BLEND);
+
+        // PASS 4: ACES Filmic + SSAO + Bloom + Volumetric God-Rays -> LDR Buffer
+        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, ldrFbo);
         glViewport(0, 0, width, height);
         gl::fn.UseProgram(progPost);
         gl::fn.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, hdrColorTex);
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPost, "uSceneTex"), 0);
         gl::fn.ActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, bloomTex[0]);
+        glBindTexture(GL_TEXTURE_2D, bloomMipTex[0]);
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPost, "uBloomTex"), 1);
         gl::fn.ActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, ssaoTex);
+        glBindTexture(GL_TEXTURE_2D, ssaoBlurTex);
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPost, "uSsaoTex"), 2);
 
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPost, "uExposure"), exposure);
@@ -758,6 +952,19 @@ private:
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPost, "uVisorMode"), visorMode);
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPost, "uDamageFlash"), dmgFlash);
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPost, "uSlipWarp"), warpFx);
+        gl::fn.Uniform2f(gl::fn.GetUniformLocation(progPost, "uSunScreenPos"), sunUV.x, sunUV.y);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPost, "uGodRayStrength"), godRayStr);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        // PASS 5: Luma-Based FXAA 3.11 + Subtle 35mm Sensor Grain -> Default Framebuffer
+        gl::fn.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width, height);
+        gl::fn.UseProgram(progFxaa);
+        gl::fn.ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ldrTex);
+        gl::fn.Uniform1i(gl::fn.GetUniformLocation(progFxaa, "uLdrTex"), 0);
+        gl::fn.Uniform2f(gl::fn.GetUniformLocation(progFxaa, "uTexelSize"), 1.0f / width, 1.0f / height);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFxaa, "uTime"), timeSec);
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
 
@@ -780,7 +987,7 @@ private:
         if (player.mode == PlayerMode::CockpitFlight || player.mode == PlayerMode::WalkInterior) {
             bool redAlert = player.pgrid.emergencyRedAlert;
             float strobe = 0.5f + 0.5f * std::sin(timeSec * 6.5f);
-            Vec3 taskCol = redAlert ? Vec3{5.0f * strobe, 0.35f, 0.25f} : Vec3{4.6f, 3.8f, 2.8f};
+            Vec3 taskCol = redAlert ? Vec3{5.0f * strobe, 0.35f, 0.25f} : Vec3{4.8f, 3.9f, 2.8f};
             lights.push_back({shipRel + player.shipRot.rotate({0.0f, -0.22f, -0.68f}), {3.2f, 1.95f, 0.55f}, 4.5f});
             lights.push_back({shipRel + player.shipRot.rotate({0.0f, 0.95f, 1.8f}), taskCol, 7.5f});
             lights.push_back({shipRel + player.shipRot.rotate({0.0f, 0.95f, 4.4f}), taskCol * 1.15f, 8.0f});
@@ -792,7 +999,7 @@ private:
             if (player.pgrid.floodlightsOn) {
                 Vec3d flPos = (player.mode == PlayerMode::ZeroGEVA) ? (player.evaPos + Vec3d(player.evaRot.forward() * 1.5f))
                                                                     : (player.shipPos + Vec3d(player.shipRot.rotate({0, 1.5f, -15.0f})));
-                lights.push_back({(flPos - camWorld).toFloat(), {5.5f, 5.2f, 4.8f}, 55.0f});
+                lights.push_back({(flPos - camWorld).toFloat(), {6.2f, 5.8f, 5.2f}, 65.0f});
             }
             if (player.miningLaserActive && player.miningBeamHit) {
                 lights.push_back({(player.miningBeamHitPos - camWorld).toFloat(), {9.0f, 4.2f, 1.2f}, 85.0f});
@@ -815,7 +1022,8 @@ private:
     void bindPbrGlobalUniforms(const Mat4& viewProj, const Mat4& lightSpace,
                                const Vec3& sunDir, const Vec3& sunColor,
                                const Vec3& planetDir, const Vec3& planetColor,
-                               const std::vector<PointLightData>& lights, float surfaceHaze) const {
+                               const std::vector<PointLightData>& lights,
+                               const Vec3& hazeColor, float hazeDensity) const {
         gl::fn.UseProgram(progPbr);
         gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progPbr, "uViewProj"), 1, GL_FALSE, viewProj.data());
         gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progPbr, "uLightSpace"), 1, GL_FALSE, lightSpace.data());
@@ -824,7 +1032,8 @@ private:
         gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uSunColor"), sunColor.x, sunColor.y, sunColor.z);
         gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uPlanetDir"), planetDir.x, planetDir.y, planetDir.z);
         gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uPlanetColor"), planetColor.x, planetColor.y, planetColor.z);
-        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uSurfaceHaze"), surfaceHaze);
+        gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uHazeColor"), hazeColor.x, hazeColor.y, hazeColor.z);
+        gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uHazeDensity"), hazeDensity);
 
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPbr, "uAlbedoMap"), 0);
         gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPbr, "uNormalMap"), 1);
@@ -850,25 +1059,32 @@ private:
 
     void drawPbrBundle(const MeshBundle& bundle, const Mat4& model, const CockpitMfdRenderer& mfds,
                        float radiatorHeat, float centrifugeAng, float wear,
-                       Vec3 extraEmissive = {0, 0, 0}, float damageAmt = 0.0f, float weldAmt = 0.0f) const {
+                       Vec3 extraEmissive = {0, 0, 0}, float damageAmt = 0.0f, float weldAmt = 0.0f,
+                       const Vec3* tintOverride = nullptr) const {
         for (const auto& part : bundle.parts) {
             Mat4 m = model;
             if (part.animGroup == 1) m = model * Mat4::fromQuat(Quat::fromAxisAngle({1, 0, 0}, centrifugeAng));
             else if (part.animGroup == 2) m = model * Mat4::fromQuat(Quat::fromAxisAngle({1, 0, 0}, -centrifugeAng * 0.85f));
 
+            Vec3 t = tintOverride ? Vec3{part.tint.x * tintOverride->x, part.tint.y * tintOverride->y, part.tint.z * tintOverride->z} : part.tint;
+            int flags = part.materialFlags;
+            if (part.material == MaterialId::LunarRegolith) flags |= 1;
+            if (part.material == MaterialId::GlassCanopy) flags |= 2;
+
             gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progPbr, "uModel"), 1, GL_FALSE, m.data());
-            gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uTint"), part.tint.x, part.tint.y, part.tint.z);
+            gl::fn.Uniform3f(gl::fn.GetUniformLocation(progPbr, "uTint"), t.x, t.y, t.z);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uRoughnessScale"), part.roughnessScale);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uMetallicScale"), part.metallicScale);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uNormalStrength"), part.normalStrength);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uUVScale"), part.uvScale);
             gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPbr, "uIsInterior"), part.isInterior ? 1 : 0);
             gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPbr, "uIsMfdScreen"), (part.mfdSlot >= 0) ? 1 : 0);
+            gl::fn.Uniform1i(gl::fn.GetUniformLocation(progPbr, "uMaterialFlags"), flags);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uWearAmount"), wear);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uDamageAmount"),
-                             (part.material == MaterialId::CeramicHull || part.material == MaterialId::DarkComposite) ? damageAmt : 0.0f);
+                             (part.material == MaterialId::CeramicHull || part.material == MaterialId::DarkComposite || part.material == MaterialId::PaintedAlloy) ? damageAmt : 0.0f);
             gl::fn.Uniform1f(gl::fn.GetUniformLocation(progPbr, "uWeldAmount"),
-                             (part.material == MaterialId::CeramicHull) ? weldAmt : 0.0f);
+                             (part.material == MaterialId::CeramicHull || part.material == MaterialId::PaintedAlloy) ? weldAmt : 0.0f);
 
             float emBoost = part.isRadiator ? (0.15f + radiatorHeat * 1.95f) : part.emissiveBoost;
             Vec3 emCol = part.emissiveColor + extraEmissive;
@@ -901,6 +1117,20 @@ private:
         gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uViewProj"), 1, GL_FALSE, viewProj.data());
         gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uCamPos"), 0, 0, 0);
         gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uTime"), timeSec);
+
+        // Glowing Slip-Eddy Distortion Pocket ring if scanned!
+        if (world.eddyBeaconVisible) {
+            Vec3 eddyRel = (world.eddyPos - camWorld).toFloat();
+            if (eddyRel.length() < 12000.0f) {
+                Mat4 mEddy = Mat4::trs(eddyRel, Quat::fromEuler(0.35f, timeSec * 0.45f, 0.2f), {48.0f, 48.0f, 18.0f});
+                gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(progFx, "uModel"), 1, GL_FALSE, mEddy.data());
+                gl::fn.Uniform3f(gl::fn.GetUniformLocation(progFx, "uColor"), 0.28f, 0.85f, 1.0f);
+                gl::fn.Uniform1f(gl::fn.GetUniformLocation(progFx, "uIntensity"), 2.8f);
+                gl::fn.Uniform1i(gl::fn.GetUniformLocation(progFx, "uMode"), 2);
+                gl::fn.BindVertexArray(meshes.planetSphere.vao);
+                glDrawElements(GL_TRIANGLES, meshes.planetSphere.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+        }
 
         auto drawPlume = [&](const Vec3d& shipPos, const Quat& shipRot, const Vec3& localBell,
                              float radius, float length, Vec3 col, float intensity) {
@@ -971,7 +1201,6 @@ private:
             drawBeam(tail, pr.pos, pr.isRailgun ? 0.55f : 0.24f, pr.color, pr.isRailgun ? 7.5f : 4.5f);
         }
 
-        // Subtle sunlit drifting volumetric dust motes near asteroid belts & stations!
         for (int i = 0; i < 32; ++i) {
             Vec3 off{
                 std::sin(i * 2.3f + timeSec * 0.08f) * 85.0f,
