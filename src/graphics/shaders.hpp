@@ -200,6 +200,56 @@ vec3 evalCookTorrance(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float 
     return (kD * albedo / PI + spec) * radiance * NdotL;
 }
 
+// Pre-integrated Subsurface Scattering (SSS) Human Skin BRDF (dual-lobe specular + warm hemoglobin wrap)
+vec3 evalSkinSSS(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float roughness) {
+    float ndlRaw = dot(N, L);
+    float ndl = max(ndlRaw, 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+
+    // Wavelength-dependent wrapped diffuse (red scatters deepest through dermis, blue least)
+    vec3 wrap = clamp((vec3(ndlRaw) + vec3(0.42, 0.20, 0.10)) / vec3(1.42, 1.20, 1.10), 0.0, 1.0);
+    // Warm subdermal blood glow peaking along the shadow terminator
+    float termBand = exp(-pow((ndlRaw - 0.06) * 2.8, 2.0));
+    vec3 sssTint = vec3(1.0, 0.34, 0.18) * termBand * 0.24;
+
+    // Dual-lobe specular: crisp epidermal oil glint + broader skin micro-surface lobe
+    vec3 H = normalize(V + L);
+    vec3 F0 = vec3(0.028);
+    vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
+    float rSharp = clamp(roughness * 0.55, 0.16, 0.42);
+    float rBroad = clamp(roughness * 1.15, 0.40, 0.78);
+    float specSharp = (DistributionGGX(N, H, rSharp) * GeometrySmith(N, V, L, rSharp)) / max(4.0 * NdotV * max(ndl, 0.001), 0.001);
+    float specBroad = (DistributionGGX(N, H, rBroad) * GeometrySmith(N, V, L, rBroad)) / max(4.0 * NdotV * max(ndl, 0.001), 0.001);
+    vec3 spec = F * (specSharp * 0.35 + specBroad * 0.65) * ndl;
+
+    // Back-scatter translucent rim (ears, nose tip, cheekbones)
+    float backRim = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0) * pow(clamp(dot(-V, L) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+    vec3 trans = albedo * vec3(1.0, 0.38, 0.22) * backRim * 0.22;
+
+    vec3 diff = (vec3(1.0) - F) * albedo * (wrap + sssTint) / PI;
+    return (diff + spec + trans) * radiance;
+}
+
+// Kajiya-Kay / Marschner-inspired Anisotropic Hair Strand Specular BRDF
+vec3 evalHairAniso(vec3 N, vec3 T, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float roughness) {
+    float ndl = clamp(dot(N, L) * 0.72 + 0.28, 0.0, 1.0);
+    float facing = smoothstep(-0.05, 0.45, dot(N, L));
+    vec3 H = normalize(V + L);
+    // Primary white-tinted cuticle sheen + secondary pigment-tinted internal scatter sheen
+    vec3 T1 = normalize(T + N * 0.10);
+    vec3 T2 = normalize(T + N * 0.24);
+    float tdH1 = dot(T1, H);
+    float tdH2 = dot(T2, H);
+    float sinTH1 = sqrt(max(1.0 - tdH1 * tdH1, 0.0));
+    float sinTH2 = sqrt(max(1.0 - tdH2 * tdH2, 0.0));
+    float spec1 = pow(sinTH1, mix(140.0, 38.0, roughness)) * 0.085;
+    float spec2 = pow(sinTH2, mix(52.0, 18.0, roughness)) * 0.140;
+    vec3 specTint1 = mix(albedo * 1.8 + vec3(0.12), vec3(0.85, 0.82, 0.78), 0.35);
+    vec3 specTint2 = albedo * 1.9 + vec3(0.03);
+    vec3 specCol = (specTint1 * spec1 + specTint2 * spec2) * facing;
+    return (albedo * (ndl / PI) + specCol) * radiance;
+}
+
 // Procedural multi-lobe HDR environment map for crisp metallic, Kapton & canopy reflections
 vec3 sampleProceduralEnv(vec3 R, float roughness, vec3 Lsun, vec3 Lplanet, int isInterior, float sunShadow) {
     if (isInterior == 1) {
@@ -262,9 +312,13 @@ float computeShadow(vec4 lightSpacePos, vec3 N, vec3 L) {
 
 void main() {
     vec2 uv = vUV * uUVScale;
-    bool isTerrain   = (uMaterialFlags & 1) != 0;
-    bool isGlass     = (uMaterialFlags & 2) != 0;
-    bool isSpacesuit = (uMaterialFlags & 4) != 0;
+    bool isTerrain    = (uMaterialFlags & 1) != 0;
+    bool isGlass      = (uMaterialFlags & 2) != 0;
+    bool isSpacesuit  = (uMaterialFlags & 4) != 0;
+    bool isSkin       = (uMaterialFlags & 8) != 0;
+    bool isHair       = (uMaterialFlags & 16) != 0;
+    bool isClearVisor = (uMaterialFlags & 32) != 0;
+    bool isEye        = (uMaterialFlags & 64) != 0;
 
     if (uIsMfdScreen == 1) {
         vec3 screenTex = texture(uAlbedoMap, vUV).rgb;
@@ -313,27 +367,42 @@ void main() {
         orm = texture(uORMMap, uv).rgb;
         nMap = texture(uNormalMap, uv).rgb * 2.0 - 1.0;
 
-        // Subtle world/object-space macro anti-tiling weathering on large exteriors
-        if (uIsInterior == 0 && !isGlass) {
+        // Subtle world/object-space macro anti-tiling weathering on large exteriors (skip human faces/eyes/hair)
+        if (uIsInterior == 0 && !isGlass && !isClearVisor && !isSkin && !isEye && !isHair) {
             float macro = fbm2(vObjPos.xz * 0.23 + vObjPos.yz * 0.17);
             albedoSample *= (0.91 + 0.16 * macro);
         }
     }
 
-    vec3 albedo = albedoSample * uTint * vColor.rgb;
+    vec3 albedo;
+    if (isEye) {
+        // Keep sclera crisp natural white while coloring ONLY the iris ring by uTint!
+        float eyeR = length(vUV - vec2(0.5));
+        float irisMask = 1.0 - smoothstep(0.215, 0.242, eyeR);
+        float pupilMask = 1.0 - smoothstep(0.068, 0.084, eyeR);
+        vec3 linearIrisTint = pow(max(uTint, vec3(0.01)), vec3(2.2));
+        vec3 tinted = mix(albedoSample, albedoSample * linearIrisTint * 1.35, irisMask);
+        albedo = mix(tinted, vec3(0.008, 0.008, 0.010), pupilMask) * vColor.rgb;
+    } else if (isSkin || isHair || isSpacesuit) {
+        // Linearize sRGB skin, hair & fabric garment dyes for physically accurate photographic depth
+        albedo = albedoSample * pow(max(uTint, vec3(0.005)), vec3(2.2)) * pow(max(vColor.rgb, vec3(0.005)), vec3(1.8));
+    } else {
+        albedo = albedoSample * uTint * vColor.rgb;
+    }
+
     float ao = orm.r;
-    float roughness = clamp(orm.g * uRoughnessScale, 0.045, 0.98);
+    float roughness = clamp(orm.g * uRoughnessScale, 0.04, 0.98);
     float metallic = clamp(orm.b * uMetallicScale, 0.0, 1.0);
 
-    // Subtle micro-machining grain
+    // Subtle micro-machining grain (skip skin/eye/glass/hair)
     float grain = microHash(floor(uv * 768.0));
-    if (!isGlass) {
+    if (!isGlass && !isClearVisor && !isSkin && !isEye && !isHair) {
         roughness = clamp(roughness + (grain - 0.5) * 0.036 * (1.0 + uWearAmount), 0.055, 0.98);
     }
 
     // Physicalized hull battle-damage & EVA zinc-chromate weld patches
     vec3 damageEmissive = vec3(0.0);
-    if (uDamageAmount > 0.05 && uIsInterior == 0 && !isTerrain && !isGlass) {
+    if (uDamageAmount > 0.05 && uIsInterior == 0 && !isTerrain && !isGlass && !isClearVisor && !isSkin && !isEye && !isHair) {
         float n1 = dmgNoise(uv * 5.5);
         float n2 = dmgNoise(uv * 16.0);
         float scar = smoothstep(0.82 - uDamageAmount * 0.40, 0.92 - uDamageAmount * 0.25, n1 * 0.65 + n2 * 0.35);
@@ -344,7 +413,7 @@ void main() {
         float heavy = smoothstep(0.45, 0.85, uDamageAmount);
         damageEmissive = vec3(1.8, 0.34, 0.04) * scar * heavy * 0.82;
     }
-    if (uWeldAmount > 0.01 && uIsInterior == 0 && !isTerrain && !isGlass) {
+    if (uWeldAmount > 0.01 && uIsInterior == 0 && !isTerrain && !isGlass && !isClearVisor && !isSkin && !isEye && !isHair) {
         vec2 wp = floor(uv * 3.0);
         float patchCell = microHash(wp + vec2(9.1, 4.7));
         vec2 wf = fract(uv * 3.0);
@@ -359,10 +428,41 @@ void main() {
     // Tangent-space normal mapping
     nMap.xy *= uNormalStrength;
     nMap = normalize(nMap);
-    mat3 TBN = mat3(normalize(vTangent), normalize(vBitangent), normalize(vNormal));
+    vec3 wT = normalize(vTangent);
+    vec3 wB = normalize(vBitangent);
+    vec3 wN = normalize(vNormal);
+    mat3 TBN = mat3(wT, wB, wN);
     vec3 N = normalize(TBN * nMap);
     vec3 V = normalize(uCamPos - vWorldPos);
     float NdotV = max(dot(N, V), 0.001);
+
+    // Crystal-clear curved polycarbonate EVA helmet dome (alpha-blended Fresnel glass over sculpted human face)
+    if (isClearVisor) {
+        vec3 Lsun = normalize(uSunDir);
+        vec3 Lplanet = normalize(uPlanetDir);
+        vec3 R = reflect(-V, N);
+        float gfres = pow(1.0 - NdotV, 3.0);
+        vec3 envRefl = sampleProceduralEnv(R, 0.035, Lsun, Lplanet, uIsInterior, 1.0);
+        vec3 Hsun = normalize(V + Lsun);
+        float sunGlint = pow(max(dot(N, Hsun), 0.0), 260.0) * 2.2;
+        vec3 ptGlint = vec3(0.0);
+        for (int i = 0; i < uNumPointLights; ++i) {
+            vec3 toL = uPointPos[i] - vWorldPos;
+            float dist = length(toL);
+            if (dist < uPointRadius[i]) {
+                vec3 L = toL / max(dist, 0.001);
+                float atten = clamp(1.0 - dist / uPointRadius[i], 0.0, 1.0);
+                atten = (atten * atten) / (1.0 + 0.025 * dist * dist);
+                vec3 Hp = normalize(V + L);
+                ptGlint += uPointColor[i] * atten * pow(max(dot(N, Hp), 0.0), 190.0) * 0.55;
+            }
+        }
+        vec3 arCoat = vec3(0.10, 0.24, 0.34) * gfres * 0.55;
+        vec3 col = envRefl * (0.28 + 0.95 * gfres) + uSunColor * sunGlint * 0.45 + ptGlint + arCoat;
+        float alpha = clamp(0.11 + 0.64 * gfres + min(sunGlint * 0.25, 0.25), 0.10, 0.84);
+        FragColor = vec4(col, alpha);
+        return;
+    }
 
     if (isGlass) {
         albedo = pow(vec3(0.02, 0.032, 0.046), vec3(2.2)) * uTint;
@@ -370,14 +470,20 @@ void main() {
         metallic = 0.05;
     }
 
-    vec3 F0 = isGlass ? vec3(0.055) : mix(vec3(0.04), albedo, metallic);
+    vec3 F0 = isGlass ? vec3(0.055) : (isSkin ? vec3(0.028) : (isEye ? vec3(0.038) : mix(vec3(0.04), albedo, metallic)));
     vec3 Lo = vec3(0.0);
 
     // 1. Primary directional sun light with 16-tap Vogel PCF shadow
     vec3 Lsun = normalize(uSunDir);
     float shadow = computeShadow(vLightSpacePos, N, Lsun);
     float sunScale = (uIsInterior == 1) ? 0.58 : 1.0;
-    Lo += evalCookTorrance(N, V, Lsun, uSunColor * sunScale, albedo, roughness, metallic, F0) * shadow;
+    if (isSkin) {
+        Lo += evalSkinSSS(N, V, Lsun, uSunColor * sunScale, albedo, roughness) * mix(0.28, 1.0, shadow);
+    } else if (isHair) {
+        Lo += evalHairAniso(N, wB, V, Lsun, uSunColor * sunScale, albedo, roughness) * mix(0.25, 1.0, shadow);
+    } else {
+        Lo += evalCookTorrance(N, V, Lsun, uSunColor * sunScale, albedo, roughness, metallic, F0) * shadow;
+    }
 
     // 2. Procedural Multi-Lobe HDR IBL + Fdez-Aguera Multi-Scatter Energy Compensation
     vec3 Lplanet = normalize(uPlanetDir);
@@ -403,20 +509,24 @@ void main() {
     } else if (uIsInterior == 0) {
         float wrap = clamp(dot(N, Lplanet) * 0.5 + 0.5, 0.0, 1.0);
         vec3 planetIrr = uPlanetColor * (0.42 + 0.58 * wrap);
-        Lo += evalCookTorrance(N, V, Lplanet, planetIrr * 1.9, albedo, clamp(roughness + 0.12, 0.10, 0.98), metallic, F0);
+        if (isSkin) {
+            Lo += evalSkinSSS(N, V, Lplanet, planetIrr * 1.4, albedo, clamp(roughness + 0.10, 0.15, 0.85));
+        } else {
+            Lo += evalCookTorrance(N, V, Lplanet, planetIrr * 1.9, albedo, clamp(roughness + 0.12, 0.10, 0.98), metallic, F0);
+        }
 
         vec3 irradiance = mix(vec3(0.018, 0.022, 0.030), uPlanetColor * 0.42, wrap);
         vec3 iblDiff = kD_ibl * albedo * irradiance;
         vec3 iblSpec = (FssEss + FmsEms) * prefiltered * mix(0.72, 1.25, metallic);
         Lo += (iblDiff + iblSpec) * ao;
     } else {
-        vec3 upIrr = mix(vec3(0.048, 0.042, 0.034), vec3(0.115, 0.105, 0.088), N.y * 0.5 + 0.5);
+        vec3 upIrr = mix(vec3(0.052, 0.045, 0.036), vec3(0.125, 0.112, 0.095), N.y * 0.5 + 0.5);
         vec3 iblDiff = kD_ibl * albedo * upIrr;
         vec3 iblSpec = (FssEss + FmsEms) * prefiltered * mix(0.65, 1.18, metallic);
         Lo += (iblDiff + iblSpec) * ao;
     }
 
-    // Soft velvet Nomex micro-fiber rim scatter on EVA spacesuits
+    // Soft velvet Nomex / ballistic cloth micro-fiber rim scatter on suits & jackets
     if (isSpacesuit) {
         float sheen = pow(1.0 - NdotV, 3.2) * (0.35 + 0.65 * max(dot(N, Lsun), 0.0));
         Lo += albedo * vec3(1.0, 0.95, 0.88) * sheen * 0.28;
@@ -430,8 +540,25 @@ void main() {
             vec3 L = toL / max(dist, 0.001);
             float atten = clamp(1.0 - dist / uPointRadius[i], 0.0, 1.0);
             atten = (atten * atten) / (1.0 + 0.025 * dist * dist);
-            Lo += evalCookTorrance(N, V, L, uPointColor[i] * atten, albedo, roughness, metallic, F0);
+            if (isSkin) {
+                Lo += evalSkinSSS(N, V, L, uPointColor[i] * atten, albedo, roughness);
+            } else if (isHair) {
+                Lo += evalHairAniso(N, wB, V, L, uPointColor[i] * atten, albedo, roughness);
+            } else {
+                Lo += evalCookTorrance(N, V, L, uPointColor[i] * atten, albedo, roughness, metallic, F0);
+            }
+            // Crisp wet corneal catchlight on human eyes!
+            if (isEye) {
+                vec3 Hp = normalize(V + L);
+                Lo += uPointColor[i] * atten * pow(max(dot(N, Hp), 0.0), 220.0) * 0.95;
+            }
         }
+    }
+
+    // Primary sun corneal catchlight on eyes
+    if (isEye) {
+        vec3 Hsun = normalize(V + Lsun);
+        Lo += uSunColor * sunScale * shadow * pow(max(dot(N, Hsun), 0.0), 240.0) * 0.85;
     }
 
     // 4. Emissive

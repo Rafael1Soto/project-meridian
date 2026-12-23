@@ -3,6 +3,7 @@
 #include "../core/math_types.hpp"
 #include "gl_loader.hpp"
 #include "mesh_builder.hpp"
+#include "npc_creator.hpp"
 #include "proc_textures.hpp"
 #include "shaders.hpp"
 #include "../sim/player.hpp"
@@ -28,6 +29,7 @@ struct PointLightData {
 // - 3072x3072 Hard-Vacuum Solar Shadow Map + 16-tap rotated Vogel PCF
 // - Camera-Relative 32-bit Transforms from 64-bit Heliocentric Coordinates
 // - Cook-Torrance GGX PBR + Procedural HDR IBL + Fdez-Aguera Multi-Scatter
+// - Human Skin Subsurface Scattering (SSS), Anisotropic Hair & Clear Poly Visors
 // - Normal-Oriented Horizon SSAO (GTAO) + 5x5 Bilateral Depth-Aware Blur
 // - 5-Tier Progressive HDR Bloom (Karis 13-tap downsample + 9-tap tent upsample)
 // - Radial Volumetric Crepuscular God-Rays + ACES Filmic + FXAA 3.11 + 35mm Grain
@@ -86,6 +88,8 @@ public:
 
     MaterialLibrary materials;
     MeshLibrary meshes;
+    NpcRendererCreator npcCreator;
+    MeshBundle studioStage;
 
     void init(int w, int h) {
         width = w;
@@ -119,6 +123,8 @@ public:
 
         materials.initAll();
         meshes.initAll();
+        npcCreator.initDefaultRoster();
+        buildStudioStage();
     }
 
     void resize(int w, int h) {
@@ -135,6 +141,10 @@ public:
         }
         if (player.mode == PlayerMode::StationConcourse) {
             renderConcourseScene(world, player, mfds, timeSec);
+            return;
+        }
+        if (player.mode == PlayerMode::NpcStudio) {
+            renderNpcStudioScene(player, mfds, timeSec);
             return;
         }
 
@@ -257,10 +267,15 @@ public:
             if (eh.destroyed) continue;
             Vec3d rel = eh.pos - camWorld;
             if (rel.length() > 800.0) continue;
-            const MeshBundle& mb = eh.isKestrelTick ? meshes.shipMantis : meshes.npcCrewFigure;
-            float sc = eh.isKestrelTick ? 0.16f : 1.0f;
-            drawPbrBundle(mb, Mat4::trs(rel.toFloat(), Quat::fromEuler(0, timeSec * 1.1f, 0), {sc, sc, sc}),
-                          mfds, 0.8f, 0.0f, 0.4f, eh.isKestrelTick ? Vec3{1.0f, 0.25f, 0.08f} : Vec3{0, 0, 0});
+            if (eh.isKestrelTick) {
+                drawPbrBundle(meshes.shipMantis, Mat4::trs(rel.toFloat(), Quat::fromEuler(0, timeSec * 1.1f, 0), {0.16f, 0.16f, 0.16f}),
+                              mfds, 0.8f, 0.0f, 0.4f, {1.0f, 0.25f, 0.08f});
+            } else if (const NpcAsset* raider = npcCreator.getNpc("raider_0")) {
+                std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)> bones;
+                NpcRendererCreator::evaluateSkeleton(raider->recipe, timeSec, 0.0f, 0.0f, bones);
+                Quat faceCam = Quat::lookRotation((-rel.toFloat()).normalized(), {0, 1, 0});
+                NpcRendererCreator::drawNpc(*raider, Mat4::trs(rel.toFloat(), faceCam, {1, 1, 1}), bones, progPbr, materials, false);
+            }
         }
         for (const auto& sh : world.ships) {
             Vec3d rel = sh.pos - camWorld;
@@ -351,6 +366,14 @@ public:
             {-1.72f, 0.82f,  2.35f}, { 1.72f, 0.82f,  2.35f}
         };
 
+        Vec3 eng1{-4.2f, SurfaceState::sampleHeight(-4.2f, 10.5f), 10.5f};
+        Vec3 eng2{-0.2f, SurfaceState::sampleHeight(-0.2f, 10.0f), 10.0f};
+        std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)> surfBones0, surfBones1;
+        const NpcAsset* surfNpc0 = npcCreator.getNpc("surface_0");
+        const NpcAsset* surfNpc1 = npcCreator.getNpc("surface_1");
+        if (surfNpc0) NpcRendererCreator::evaluateSkeleton(surfNpc0->recipe, timeSec, 0.0f, 0.0f, surfBones0);
+        if (surfNpc1) NpcRendererCreator::evaluateSkeleton(surfNpc1->recipe, timeSec, 0.0f, 0.0f, surfBones1);
+
         // PASS 1: 3072x3072 SOLAR SHADOW MAP
         beginShadowPass(lightSpace);
         Mat4 mSurfOrigin = Mat4::translate(-camF);
@@ -363,6 +386,8 @@ public:
             Mat4 mW = Mat4::trs(roverRel + rRot.rotate(wheelLocal[w]), (rRot * qSteer * qSpin).normalized(), {1, 1, 1});
             drawBundleShadow(meshes.arv6RoverWheel, mW);
         }
+        if (surfNpc0) NpcRendererCreator::drawNpcShadow(*surfNpc0, Mat4::trs(eng1 - camF, Quat::fromEuler(0, 2.8f, 0), {1, 1, 1}), surfBones0, progShadow);
+        if (surfNpc1) NpcRendererCreator::drawNpcShadow(*surfNpc1, Mat4::trs(eng2 - camF, Quat::fromEuler(0, -2.5f, 0), {1, 1, 1}), surfBones1, progShadow);
         glCullFace(GL_BACK);
 
         // PASS 2: MAIN MSAA HDR PBR SCENE
@@ -405,10 +430,8 @@ public:
         drawPbrBundle(meshes.getShipMesh(player.shipType), Mat4::trs(padPos - camF, Quat::fromEuler(0, 0.9f, 0), {pSc, pSc, pSc}),
                       mfds, 0.18f, 0.0f, 0.35f, {0, 0, 0}, player.hullDamageVisual, player.hullWeldVisual);
 
-        Vec3 eng1{-4.2f, SurfaceState::sampleHeight(-4.2f, 10.5f), 10.5f};
-        Vec3 eng2{-0.2f, SurfaceState::sampleHeight(-0.2f, 10.0f), 10.0f};
-        drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(eng1 - camF, Quat::fromEuler(0, 2.8f, 0), {1.0f, 1.0f, 1.0f}), mfds, 0, 0, 0.2f);
-        drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(eng2 - camF, Quat::fromEuler(0, -2.5f, 0), {1.0f, 1.0f, 1.0f}), mfds, 0, 0, 0.2f);
+        if (surfNpc0) NpcRendererCreator::drawNpc(*surfNpc0, Mat4::trs(eng1 - camF, Quat::fromEuler(0, 2.8f, 0), {1, 1, 1}), surfBones0, progPbr, materials, false);
+        if (surfNpc1) NpcRendererCreator::drawNpc(*surfNpc1, Mat4::trs(eng2 - camF, Quat::fromEuler(0, -2.5f, 0), {1, 1, 1}), surfBones1, progPbr, materials, false);
 
         if (!player.surface.droneRecovered) {
             drawPbrBundle(meshes.shipMantis, Mat4::trs(player.surface.dronePos - camF, Quat::fromEuler(0.35f, 0.7f, 0.5f), {0.28f, 0.28f, 0.28f}), mfds, 0.5f, 0, 0.8f);
@@ -507,11 +530,51 @@ public:
         Vec3 berthPos{-34.0f, 4.5f, -4.0f};
         Mat4 mTram = Mat4::trs(Vec3{0.0f, -1.15f, player.concourse.tramZ} - camF, Quat::identity(), {1, 1, 1});
 
-        // Shadow pass: exterior drydock ship + concourse window ribs + tram!
+        // Pre-evaluate hierarchical skeletons & eye-line head tracking for all Concourse NPCs!
+        struct ConcourseNpcInst {
+            const NpcAsset* asset = nullptr;
+            Mat4 worldModel;
+            std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)> bones;
+        };
+        std::vector<ConcourseNpcInst> concNpcs;
+        auto pushConcourseNpc = [&](const std::string& key, const Vec3& pos, float yaw) {
+            const NpcAsset* a = npcCreator.getNpc(key);
+            if (!a) return;
+            Vec3 toCamW = camF - (pos + Vec3{0.0f, 1.62f, 0.0f});
+            float dist = toCamW.length();
+            float trackYaw = 0.0f, trackPitch = 0.0f;
+            if (dist < 10.0f && dist > 0.25f) {
+                Vec3 localToCam = Quat::fromEuler(0.0f, -yaw, 0.0f).rotate(toCamW);
+                float relY = std::atan2(-localToCam.x, -localToCam.z);
+                if (std::fabs(relY) < 1.25f) {
+                    float w = smoothstep(10.0f, 3.0f, dist);
+                    trackYaw = clamp(relY, -0.58f, 0.58f) * w;
+                    trackPitch = clamp(std::atan2(localToCam.y, std::hypot(localToCam.x, localToCam.z)), -0.28f, 0.24f) * w;
+                }
+            }
+            ConcourseNpcInst inst;
+            inst.asset = a;
+            inst.worldModel = Mat4::trs(pos - camF, Quat::fromEuler(0, yaw, 0), {1, 1, 1});
+            NpcRendererCreator::evaluateSkeleton(a->recipe, timeSec, trackYaw, trackPitch, inst.bones);
+            concNpcs.push_back(inst);
+        };
+        for (const auto& c : player.concourse.crew) {
+            pushConcourseNpc("crew_" + std::to_string(c.id), c.stationPos, c.facingYaw);
+        }
+        const Vec3 dockers[3] = {{-7.8f, 0.0f, 8.0f}, {-8.0f, 0.0f, -2.5f}, {-7.6f, 0.0f, -11.0f}};
+        const float dockYaw[3] = {1.38f, 1.65f, 1.48f};
+        for (int i = 0; i < 3; ++i) {
+            pushConcourseNpc("docker_" + std::to_string(i), dockers[i], dockYaw[i]);
+        }
+
+        // Shadow pass: exterior drydock ship + concourse window ribs + tram + all NPCs!
         beginShadowPass(lightSpace);
         drawBundleShadow(meshes.portVesperConcourse, mOrigin, 0.0f, true);
         drawBundleShadow(meshes.magLevTram, mTram, 0.0f, true);
         drawBundleShadow(meshes.getShipMesh(player.shipType), Mat4::trs(berthPos - camF, Quat::fromEuler(0.05f, 1.55f, 0.0f), {1.15f, 1.15f, 1.15f}));
+        for (const auto& ni : concNpcs) {
+            NpcRendererCreator::drawNpcShadow(*ni.asset, ni.worldModel, ni.bones, progShadow);
+        }
         glCullFace(GL_BACK);
 
         // MAIN MSAA HDR PASS
@@ -528,8 +591,9 @@ public:
             {Vec3{-0.5f, 8.2f, 12.0f} - camF, {9.8f, 8.6f, 6.4f}, 28.0f},
             {Vec3{-0.5f, 8.2f, -4.0f} - camF, {9.8f, 8.6f, 6.4f}, 28.0f},
             {Vec3{-0.5f, 8.2f, -18.0f} - camF, {8.8f, 7.8f, 5.8f}, 28.0f},
-            {Vec3{ 7.2f, 5.0f, -6.0f} - camF, {5.5f, 9.6f, 5.0f}, 22.0f},  // Hydroponic grow-light bounce
-            {Vec3{ 6.8f, 2.8f, 10.5f} - camF, {11.0f, 6.4f, 2.2f}, 19.0f}, // The Burnout warm amber glow
+            {Vec3{ 7.2f, 5.0f, -6.0f} - camF, {4.8f, 8.2f, 4.4f}, 22.0f},  // Hydroponic grow-light bounce
+            {Vec3{ 3.8f, 2.7f, 11.8f} - camF, {3.4f, 2.5f, 1.7f}, 15.0f},  // The Burnout warm bar key light on crew
+            {Vec3{ 3.8f, 2.6f,  7.5f} - camF, {2.8f, 2.4f, 2.1f}, 14.0f},  // Burnout mid-bar crew face fill
             {Vec3{-28.0f, 6.0f, -4.0f} - camF, {8.0f, 12.5f, 18.0f}, 48.0f} // Berth 01 blue-white welding arc
         };
 
@@ -543,14 +607,8 @@ public:
         drawPbrBundle(meshes.portVesperConcourse, mOrigin, mfds, 0.0f, 0.0f, 0.25f);
         drawPbrBundle(meshes.magLevTram, mTram, mfds, 0.0f, 0.0f, 0.2f);
 
-        for (const auto& c : player.concourse.crew) {
-            drawPbrBundle(meshes.npcCrewFigure,
-                          Mat4::trs(c.stationPos - camF, Quat::fromEuler(0, c.facingYaw, 0), {1, 1, 1}),
-                          mfds, 0, 0, 0.2f);
-        }
-        const Vec3 dockers[3] = {{-7.8f, 0.0f, 8.0f}, {-8.0f, 0.0f, -2.5f}, {-7.6f, 0.0f, -11.0f}};
-        for (const auto& dp : dockers) {
-            drawPbrBundle(meshes.npcCrewFigure, Mat4::trs(dp - camF, Quat::fromEuler(0, 1.55f, 0), {1, 1, 1}), mfds, 0, 0, 0.2f);
+        for (const auto& ni : concNpcs) {
+            NpcRendererCreator::drawNpc(*ni.asset, ni.worldModel, ni.bones, progPbr, materials, true);
         }
 
         // Berth 01 animated blue-white arc-welding sparks outside left Drydock window
@@ -591,6 +649,98 @@ public:
             sunVis = 0.85f;
         }
         finishPostProcess(invProj, zNear, zFar, 1.32f, 0.32f, 0.64f, 0, 0.0f, 0.0f, winSunUV, 0.32f * sunVis, timeSec);
+    }
+
+    // ==================== 3-POINT PHOTOGRAPHIC NPC RENDERER CREATOR STUDIO ====================
+    void buildStudioStage() {
+        studioStage.parts.clear();
+        RawMeshBuilder deck, pedestal, rimGlow, ribs;
+        // Clean studio floor & architectural dark ribbed inspection bay backdrop
+        deck.addBox({0.0f, -0.14f, 0.0f}, {9.0f, 0.08f, 9.0f}, Quat::identity(), {1, 1, 1, 0}, 0.45f);
+        // Machined circular turntable pedestal beneath character's boots (top sits cleanly at y = 0.0!)
+        pedestal.addCylinder({0.0f, -0.06f, 0.0f}, {0.0f, 0.00f, 0.0f}, 0.92f, 0.86f, 48);
+        pedestal.addCylinder({0.0f, -0.10f, 0.0f}, {0.0f, -0.06f, 0.0f}, 1.08f, 0.96f, 48);
+        rimGlow.addTorus({0.0f, -0.055f, 0.0f}, {0, 1, 0}, 0.93f, 0.012f, 48, 8, {0.32f, 0.82f, 1.0f, 1.0f});
+
+        // Curved NASA-punk drydock studio cove wall behind the subject (+Z)
+        for (int i = -4; i <= 4; ++i) {
+            float ang = i * 0.26f;
+            float rx = std::sin(ang) * 4.6f;
+            float rz = std::cos(ang) * 4.6f;
+            ribs.addChamferedBox({rx, 2.2f, rz}, {0.16f, 2.6f, 0.22f}, 0.04f, Quat::fromEuler(0, ang, 0));
+        }
+        ribs.addBox({0.0f, 2.2f, 5.1f}, {6.8f, 2.8f, 0.15f}, Quat::identity(), {1, 1, 1, 0}, 0.22f);
+        ribs.addBox({0.0f, 4.4f, 0.0f}, {6.5f, 0.15f, 6.5f}, Quat::identity(), {1, 1, 1, 0}, 0.22f);
+        // Overhead softbox light strip bar
+        rimGlow.addBox({0.0f, 3.65f, -0.8f}, {1.6f, 0.05f, 0.22f}, Quat::identity(), {1.0f, 0.94f, 0.86f, 1.0f});
+        rimGlow.addBox({-2.2f, 2.1f, 2.6f}, {0.06f, 1.35f, 0.12f}, Quat::identity(), {0.35f, 0.80f, 1.0f, 1.0f});
+
+        studioStage.parts.push_back(deck.upload(MaterialId::DeckGrating, {0.38f, 0.40f, 0.44f}, 0.78f, 0.72f, 0.75f, {0, 0, 0}, 1.0f, 1.0f, true));
+        studioStage.parts.push_back(pedestal.upload(MaterialId::PaintedAlloy, {0.34f, 0.36f, 0.40f}, 0.48f, 0.78f, 0.65f, {0, 0, 0}, 1.0f, 1.0f, true));
+        studioStage.parts.push_back(ribs.upload(MaterialId::DarkComposite, {0.22f, 0.24f, 0.28f}, 0.76f, 0.55f, 0.80f, {0, 0, 0}, 1.0f, 1.0f, true));
+        studioStage.parts.push_back(rimGlow.upload(MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 3.2f, 1.0f, true));
+    }
+
+    void renderNpcStudioScene(const PlayerState& player, const CockpitMfdRenderer& mfds, float timeSec) {
+        npcCreator.ensureStudioBuilt();
+
+        Vec3d camWorld;
+        Quat camRot;
+        player.getCameraPose(camWorld, camRot);
+        Vec3 camF = camWorld.toFloat();
+
+        Mat4 view = Mat4::lookAt({0, 0, 0}, camRot.forward(), camRot.up());
+        float aspect = static_cast<float>(width) / std::max(1, height);
+        float zNear = 0.04f, zFar = 60.0f;
+        float fovRad = 42.0f * DEG2RADf; // 50mm portrait prime lens FOV — zero perspective distortion on faces!
+        Mat4 proj = Mat4::perspective(fovRad, aspect, zNear, zFar);
+        Mat4 invProj = invertPerspective(fovRad, aspect, zNear, zFar);
+        Mat4 viewProj = proj * view;
+
+        // 3-Point Rembrandt Cinema Key Light (warm 45-deg side-top key casting crisp facial & collar shadows!)
+        Vec3 sunDir = Vec3{0.62f, 0.46f, -0.63f}.normalized();
+        Vec3 sunColor = {2.55f, 2.24f, 1.92f};
+        Vec3 planetDir = Vec3{-0.55f, -0.45f, -0.70f}.normalized();
+        Vec3 planetCol = {0.26f, 0.34f, 0.44f};
+
+        Vec3 focusRel = Vec3{0.0f, 1.05f, 0.0f} - camF;
+        Mat4 lightSpace = Mat4::ortho(-2.4f, 2.4f, -2.4f, 2.4f, 0.5f, 14.0f) *
+                          Mat4::lookAt(focusRel + sunDir * 5.5f, focusRel, {0, 1, 0});
+
+        std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)> bones;
+        // Subtle natural eye contact toward the studio portrait camera!
+        float headY = clamp(player.studioYaw * 0.45f, -0.35f, 0.35f);
+        float headP = clamp(player.studioPitch * 0.35f, -0.18f, 0.18f);
+        NpcRendererCreator::evaluateSkeleton(npcCreator.studioAsset.recipe, timeSec, headY, headP, bones);
+
+        Mat4 mNpc = Mat4::translate(-camF);
+        Mat4 mStage = Mat4::translate(-camF);
+
+        // PASS 1: ULTRA-CRISP 3072px CLOSE-UP PORTRAIT SHADOW MAP
+        beginShadowPass(lightSpace);
+        drawBundleShadow(studioStage, mStage, 0.0f, true);
+        NpcRendererCreator::drawNpcShadow(npcCreator.studioAsset, mNpc, bones, progShadow);
+        glCullFace(GL_BACK);
+
+        // PASS 2: MAIN 4x MSAA HDR STUDIO PASS
+        beginScenePass(0.018f, 0.022f, 0.030f);
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
+
+        // Balanced 4:1 Cinema 3-Point Portrait Lighting (Key + Cool Edge Rim + Soft Fill + Subtle Datapad Bounce)
+        std::vector<PointLightData> lights = {
+            {Vec3{ 1.65f, 2.10f, -1.85f} - camF, {2.35f, 2.08f, 1.80f}, 9.5f},  // Warm Rembrandt key fill + catchlight
+            {Vec3{-1.55f, 2.25f,  1.45f} - camF, {3.40f, 5.40f, 7.60f}, 10.5f}, // Crisp cool cyan silhouette rim kicker
+            {Vec3{-1.65f, 1.50f, -1.75f} - camF, {0.95f, 1.08f, 1.24f}, 9.5f},  // Subtle cool-neutral shadow fill
+            {Vec3{ 0.05f, 1.05f, -0.75f} - camF, {0.85f, 0.56f, 0.28f}, 3.2f}   // Warm M-Slate bounce onto chest/jaw
+        };
+
+        bindPbrGlobalUniforms(viewProj, lightSpace, sunDir, sunColor, planetDir, planetCol, lights, {0, 0, 0}, 0.0f);
+        drawPbrBundle(studioStage, mStage, mfds, 0.0f, 0.0f, 0.18f);
+        NpcRendererCreator::drawNpc(npcCreator.studioAsset, mNpc, bones, progPbr, materials, true);
+
+        resolveSceneMsaa();
+        finishPostProcess(invProj, zNear, zFar, 1.06f, 0.22f, 0.45f, 0, 0.0f, 0.0f, {0.5f, 0.5f}, 0.0f, timeSec);
     }
 
     bool saveScreenshotPNG(const std::string& path) const {

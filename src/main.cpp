@@ -10,6 +10,7 @@
 #include "ui/eva_hud.hpp"
 #include "ui/main_menu.hpp"
 #include "ui/mslate_ui.hpp"
+#include "ui/npc_studio_ui.hpp"
 #include "ui/tactical_map.hpp"
 
 #include <SDL2/SDL.h>
@@ -25,6 +26,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
                                  Canvas2D& ui2d, CockpitMfdRenderer& mfds,
                                  HudRenderer& hud, TacticalMapUI& tacMap,
                                  MainMenuUI& mainMenu, MSlateUI& mSlate,
+                                 NpcStudioUI& npcStudio,
                                  World& world, PlayerState& player) {
     std::filesystem::create_directories(outDir);
 
@@ -35,6 +37,7 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
         hud.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         tacMap.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         mSlate.render(ui2d, world, player, renderer.width, renderer.height);
+        npcStudio.render(ui2d, renderer.npcCreator, player, renderer.width, renderer.height);
         mainMenu.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         glFinish();
         std::string fullPath = outDir + "/" + filename;
@@ -221,6 +224,40 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
         }
     }
     capture("12_deadzone_capital_battle.png", 118.0f);
+
+    // Shot 13: Interactive 3D NPC Renderer Creator Studio — Hero Portrait (K. Vance, SSS Skin, Aniso Hair, Jacket)
+    player.mainMenuOpen = false;
+    player.mapOpen = false;
+    player.loadout.mSlateOpen = false;
+    player.mode = PlayerMode::NpcStudio;
+    renderer.npcCreator.loadStudioPreset(0); // K. Vance (Chief Engineer)
+    player.studioYaw = 0.22f;
+    player.studioPitch = 0.04f;
+    player.studioDist = 1.48f;
+    player.studioTargetY = 1.38f;
+    capture("13_npc_studio_portrait.png", 124.0f);
+
+    // Shot 14: Interactive 3D NPC Studio — Clear Polycarbonate Bubble Helmet (A. Reyes face visible through Fresnel visor!)
+    renderer.npcCreator.loadStudioPreset(4); // A. Reyes (Apollo-9 EVA Specialist with Clear Bubble Visor)
+    player.studioYaw = -0.20f;
+    player.studioPitch = 0.03f;
+    player.studioDist = 1.45f;
+    player.studioTargetY = 1.40f;
+    capture("14_npc_studio_clear_visor.png", 130.0f);
+
+    // Shot 15: Port Vesper Concourse / The Burnout Close-Up — Multi-NPC Cast Facing Camera!
+    player.mode = PlayerMode::StationConcourse;
+    world.hydrateSystem(14);
+    player.shipType = ShipArchetype::Calypso;
+    player.concourse.init();
+    player.concourse.tramZ = -14.0f;
+    player.concourse.crew[0].hired = true;
+    // Stand in front of K. Vance (5.2, 0, 11.5) & M. Orlov (5.1, 0, 8.6) both facing outward (-X) toward the player!
+    player.concourse.walkPos = {2.45f, 1.56f, 10.6f};
+    player.concourse.walkYaw = -1.38f;
+    player.concourse.walkPitch = -0.04f;
+    player.contextPrompt = "K. VANCE & M. ORLOV // THE BURNOUT CREW  |  [F] HIRE  |  [N] NPC CREATOR";
+    capture("15_npc_concourse_closeup.png", 136.0f);
 }
 
 int main(int argc, char** argv) {
@@ -309,10 +346,11 @@ int main(int argc, char** argv) {
     TacticalMapUI tacMap;
     MainMenuUI mainMenu;
     MSlateUI mSlate;
+    NpcStudioUI npcStudio;
 
-    // Headless 1080p full-game showcase verification mode (12 frames!)
+    // Headless 1080p full-game showcase verification mode (15 frames including NPC Studio & Close-Up!)
     if (!showcaseDir.empty()) {
-        renderShowcaseFrames(showcaseDir, renderer, ui2d, mfds, hud, tacMap, mainMenu, mSlate, world, player);
+        renderShowcaseFrames(showcaseDir, renderer, ui2d, mfds, hud, tacMap, mainMenu, mSlate, npcStudio, world, player);
         SDL_GL_DeleteContext(glCtx);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -330,7 +368,7 @@ int main(int argc, char** argv) {
     int shotCounter = 1;
 
     auto syncMouseCapture = [&]() {
-        bool needCursor = player.anyOverlayOpen();
+        bool needCursor = player.anyOverlayOpen() || (player.mode == PlayerMode::NpcStudio);
         mouseCaptured = !needCursor;
         SDL_SetRelativeMouseMode(mouseCaptured ? SDL_TRUE : SDL_FALSE);
     };
@@ -347,12 +385,22 @@ int main(int argc, char** argv) {
                 running = false;
             } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                 renderer.resize(ev.window.data1, ev.window.data2);
-            } else if (ev.type == SDL_MOUSEMOTION && mouseCaptured && !player.anyOverlayOpen()) {
-                input.mouseDX += static_cast<float>(ev.motion.xrel);
-                input.mouseDY += static_cast<float>(ev.motion.yrel);
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                if (player.mode == PlayerMode::NpcStudio && !player.anyOverlayOpen()) {
+                    if (ev.motion.state & SDL_BUTTON_RMASK) {
+                        player.studioYaw -= static_cast<float>(ev.motion.xrel) * 0.008f;
+                        player.studioPitch = clamp(player.studioPitch + static_cast<float>(ev.motion.yrel) * 0.005f, -0.35f, 0.45f);
+                    }
+                } else if (mouseCaptured && !player.anyOverlayOpen()) {
+                    input.mouseDX += static_cast<float>(ev.motion.xrel);
+                    input.mouseDY += static_cast<float>(ev.motion.yrel);
+                }
             } else if (ev.type == SDL_MOUSEWHEEL) {
                 if (player.mode == PlayerMode::ExternalOrbit && !player.anyOverlayOpen()) {
                     player.orbitDist = clamp(player.orbitDist - ev.wheel.y * 5.0f, 16.0f, 380.0f);
+                } else if (player.mode == PlayerMode::NpcStudio && !player.anyOverlayOpen()) {
+                    player.studioDist = clamp(player.studioDist - ev.wheel.y * 0.16f, 0.62f, 3.30f);
+                    player.studioTargetY = lerp(1.62f, 0.94f, clamp((player.studioDist - 0.65f) / 2.2f, 0.0f, 1.0f));
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 float mx = static_cast<float>(ev.button.x);
@@ -366,6 +414,11 @@ int main(int argc, char** argv) {
                     if (mSlate.handleClick(mx, my, world, player)) audio.triggerSwitchClick();
                 } else if (player.mapOpen) {
                     if (tacMap.handleClick(mx, my, world, player)) {
+                        audio.triggerSwitchClick();
+                        syncMouseCapture();
+                    }
+                } else if (player.mode == PlayerMode::NpcStudio) {
+                    if (npcStudio.handleClick(mx, my, renderer.npcCreator, player, world)) {
                         audio.triggerSwitchClick();
                         syncMouseCapture();
                     }
@@ -400,6 +453,7 @@ int main(int argc, char** argv) {
                     if (player.loadout.mSlateOpen) { player.loadout.mSlateOpen = false; syncMouseCapture(); }
                     else if (player.mapOpen) { player.mapOpen = false; syncMouseCapture(); }
                     else if (player.helpOpen) { player.helpOpen = false; syncMouseCapture(); }
+                    else if (player.mode == PlayerMode::NpcStudio) { player.toggleNpcStudio(world); syncMouseCapture(); }
                     else { player.mainMenuOpen = true; syncMouseCapture(); }
                 } else if (k == SDLK_m) {
                     player.loadout.mSlateOpen = false;
@@ -409,6 +463,10 @@ int main(int argc, char** argv) {
                 } else if (k == SDLK_i) {
                     player.mapOpen = false;
                     player.loadout.mSlateOpen = !player.loadout.mSlateOpen;
+                    syncMouseCapture();
+                    audio.triggerSwitchClick();
+                } else if (k == SDLK_n && !player.anyOverlayOpen()) {
+                    player.toggleNpcStudio(world);
                     syncMouseCapture();
                     audio.triggerSwitchClick();
                 } else if (k == SDLK_F5) {
@@ -427,12 +485,15 @@ int main(int argc, char** argv) {
                     audio.triggerSwitchClick();
                 } else if (k == SDLK_y && !player.anyOverlayOpen()) {
                     player.toggleStandUpOrSit();
+                    syncMouseCapture();
                     audio.triggerSwitchClick();
                 } else if (k == SDLK_l && !player.anyOverlayOpen()) {
                     player.toggleSurfaceLanding(world);
+                    syncMouseCapture();
                     audio.triggerSwitchClick();
                 } else if (k == SDLK_u && !player.anyOverlayOpen()) {
                     player.toggleStationConcourse(world);
+                    syncMouseCapture();
                     audio.triggerSwitchClick();
                 } else if (k == SDLK_p && !player.anyOverlayOpen()) {
                     player.triggerActivePing(world);
@@ -537,7 +598,14 @@ int main(int argc, char** argv) {
         }
 
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
-        if (!player.anyOverlayOpen()) {
+        if (player.mode == PlayerMode::NpcStudio && !player.anyOverlayOpen()) {
+            if (keys[SDL_SCANCODE_A]) player.studioYaw += 1.45f * dt;
+            if (keys[SDL_SCANCODE_D]) player.studioYaw -= 1.45f * dt;
+            if (keys[SDL_SCANCODE_W]) player.studioTargetY = clamp(player.studioTargetY + 0.75f * dt, 0.55f, 1.72f);
+            if (keys[SDL_SCANCODE_S]) player.studioTargetY = clamp(player.studioTargetY - 0.75f * dt, 0.55f, 1.72f);
+            if (keys[SDL_SCANCODE_Q]) player.studioDist = clamp(player.studioDist - 1.25f * dt, 0.62f, 3.30f);
+            if (keys[SDL_SCANCODE_E]) player.studioDist = clamp(player.studioDist + 1.25f * dt, 0.62f, 3.30f);
+        } else if (!player.anyOverlayOpen()) {
             if (keys[SDL_SCANCODE_W]) input.moveForward += 1.0f;
             if (keys[SDL_SCANCODE_S]) input.moveForward -= 1.0f;
             if (keys[SDL_SCANCODE_D]) input.moveRight += 1.0f;
@@ -554,7 +622,9 @@ int main(int argc, char** argv) {
         }
 
         bool fired = false, rcs = false, clicked = false;
-        player.update(dt, input, world, fired, rcs, clicked);
+        if (player.mode != PlayerMode::NpcStudio) {
+            player.update(dt, input, world, fired, rcs, clicked);
+        }
         if (player.pendingUiAction != 0) {
             if (player.pendingUiAction == 1) {
                 player.loadout.mSlateOpen = false;
@@ -591,7 +661,7 @@ int main(int argc, char** argv) {
         audio.weldingActive.store(player.arcTorchActive ? 1 : 0);
         audio.slipActive.store(player.slipActive ? 1 : 0);
         audio.roverMode.store(player.mode == PlayerMode::SurfaceRover ? 1 : 0);
-        audio.concourseMode.store(player.mode == PlayerMode::StationConcourse ? 1 : 0);
+        audio.concourseMode.store((player.mode == PlayerMode::StationConcourse || player.mode == PlayerMode::NpcStudio) ? 1 : 0);
         if (playerDmg > 1.0f || evaDmg > 1.0f) audio.triggerImpact();
         if (fired) audio.triggerWeapon();
         if (rcs) audio.triggerRcs();
@@ -604,6 +674,7 @@ int main(int argc, char** argv) {
         hud.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         tacMap.render(ui2d, world, player, renderer.width, renderer.height, tSec);
         mSlate.render(ui2d, world, player, renderer.width, renderer.height);
+        npcStudio.render(ui2d, renderer.npcCreator, player, renderer.width, renderer.height);
         mainMenu.render(ui2d, world, player, renderer.width, renderer.height, tSec);
 
         SDL_GL_SwapWindow(window);

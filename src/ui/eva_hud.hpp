@@ -213,13 +213,13 @@ public:
             ui.fillCircle(ctr, 2.4f, 10, {1.0f, 0.88f, 0.62f, 0.75f});
 
             const auto& sdef = getStarSystem(world.galaxy.activeSystemId);
-            ui.fillRect(18, 16, 445, 62, smokeBg);
-            ui.strokeRect(18, 16, 445, 62, 1.4f, amberDim);
+            ui.fillRect(18, 16, 548, 62, smokeBg);
+            ui.strokeRect(18, 16, 548, 62, 1.4f, amberDim);
             ui.text(28, 25, std::string(sdef.primaryHub) + " // CONCOURSE SPINE (1.01 BAR)", 1.38f, amberBright);
             char cbuf[160];
-            std::snprintf(cbuf, sizeof(cbuf), "HIRED CREW: %d / 4  |  CREDITS: %lld MC  |  [U] BOARD SHIP",
+            std::snprintf(cbuf, sizeof(cbuf), "HIRED CREW: %d / 4  |  CREDITS: %lld MC  |  [U] BOARD  |  [N] NPC CREATOR",
                           player.concourse.hiredCount(), (long long)world.playerCredits);
-            ui.text(28, 48, cbuf, 1.28f, green);
+            ui.text(28, 48, cbuf, 1.18f, green);
 
             ui.fillRect(W - 392, 16, 374, 152, smokeBg);
             ui.strokeRect(W - 392, 16, 374, 152, 1.4f, amber);
@@ -256,9 +256,9 @@ public:
                 "I                 : M-SLATE (19 ARMORS, 8 WEAPONS, MOD-18, 6 ARCS)",
                 "C / R             : IFCS COUPLED-NEWTONIAN / SILENT RUNNING LOUVERS",
                 "P / J / X / G     : RADAR PING / SYNAPSE SEVER / DECOY / EDDY PROBE",
-                "Y / U / L         : SHIP CORRIDOR / STATION CONCOURSE / PLANET ROVER",
+                "Y / U / L / N     : INTERIOR / CONCOURSE / ROVER / NPC CREATOR STUDIO",
                 "F / B / V / T     : INTERACT / DOCK-UNDOCK / CAMERA / CYCLE TARGET",
-                "1 - 6             : FLIP PHYSICAL P-GRID CIRCUIT BREAKERS",
+                "1 - 6 / O / K / H : BREAKERS / OVERDRIVE / VENT / FLOODLIGHTS",
                 "[ / ]             : SETA TIME COMPRESSION (1X - 10X)",
                 "F5 / F9 / ESC     : QUICK-SAVE / QUICK-LOAD / 8-START CHARTER MENU",
                 "F12               : SAVE 1080P PNG SCREENSHOT"

@@ -19,7 +19,8 @@ enum class PlayerMode {
     ZeroGEVA = 2,        // Outside in vacuum with Helmet Visor HUD, RCS pack, Mag-Boots, Torch & Weapons
     ExternalOrbit = 3,   // Cinematic external orbit camera around player's spacecraft
     SurfaceRover = 4,    // Multi-biome planetary surface + Mass-Driver Outpost + ARV-6 6-Wheel Rover
-    StationConcourse = 5 // Walkable station concourse, Drydock Gallery, Mag-Lev Tram & The Burnout
+    StationConcourse = 5,// Walkable station concourse, Drydock Gallery, Mag-Lev Tram & The Burnout
+    NpcStudio = 6        // Interactive 3D Photorealistic NPC Renderer & Character Creator Studio
 };
 
 struct PlayerState {
@@ -89,6 +90,13 @@ struct PlayerState {
     // Cockpit Freelook offset
     float lookYaw = 0.0f;
     float lookPitch = 0.0f;
+
+    // Interactive 3D NPC Studio Camera
+    float studioYaw = 0.24f;
+    float studioPitch = 0.05f;
+    float studioDist = 1.95f;
+    float studioTargetY = 1.24f;
+    PlayerMode studioReturnMode = PlayerMode::StationConcourse;
 
     // All Subsystems
     PGridState pgrid;
@@ -328,6 +336,21 @@ struct PlayerState {
         }
     }
 
+    void toggleNpcStudio(World& world) {
+        if (mode == PlayerMode::NpcStudio) {
+            mode = studioReturnMode;
+            world.pushComms("NPC CREATOR", "Exited Photorealistic NPC Renderer Studio.", {0.35f, 0.88f, 0.96f});
+        } else {
+            studioReturnMode = mode;
+            mode = PlayerMode::NpcStudio;
+            studioYaw = 0.26f;
+            studioPitch = 0.04f;
+            studioDist = 1.85f;
+            studioTargetY = 1.26f;
+            world.pushComms("NPC CREATOR", "Opened Photorealistic NPC Renderer Creator! Drag mouse to orbit, scroll/buttons to customize.", {0.98f, 0.72f, 0.24f});
+        }
+    }
+
     void startSlipJump(const World& world, int zoneId) {
         if (zoneId < 1 || zoneId > static_cast<int>(world.zones.size())) return;
         const auto& z = world.zones[zoneId - 1];
@@ -378,6 +401,15 @@ struct PlayerState {
         } else if (mode == PlayerMode::StationConcourse) {
             outEyeWorld = Vec3d(concourse.walkPos);
             outCamRot = Quat::fromEuler(concourse.walkPitch, concourse.walkYaw, 0.0f);
+        } else if (mode == PlayerMode::NpcStudio) {
+            // Character faces -Z, so camera starts at -Z looking toward +Z (bias target -X so subject sits cleanly centered left of right UI panel!)
+            float cp = std::cos(studioPitch), sp = std::sin(studioPitch);
+            Vec3 target{-0.22f * clamp(studioDist / 1.6f, 0.45f, 1.15f), studioTargetY, 0.0f};
+            Vec3 eye{target.x + std::sin(studioYaw) * cp * studioDist,
+                     target.y + sp * studioDist,
+                     -std::cos(studioYaw) * cp * studioDist};
+            outEyeWorld = Vec3d(eye);
+            outCamRot = Quat::lookRotation((target - eye).normalized(), {0, 1, 0});
         } else {
             float cp = std::cos(orbitPitch), sp = std::sin(orbitPitch);
             Vec3 offsetLocal{std::sin(orbitYaw) * cp * orbitDist, sp * orbitDist, std::cos(orbitYaw) * cp * orbitDist};

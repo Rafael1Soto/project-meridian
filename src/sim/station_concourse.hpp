@@ -70,16 +70,16 @@ struct StationConcourseState {
         crew = {
             {1, "K. VANCE", "CHIEF ENGINEER",
              "Ex-Foundry-09 P-Grid tech. Auto-repairs hull & boosts coolant loops by +22%.",
-             4, 6500, false, {5.6f, 0.0f, 12.0f}, -1.55f, {0.86f, 0.36f, 0.14f}},
+             4, 6500, false, {5.2f, 0.0f, 11.5f}, 1.38f, {0.86f, 0.36f, 0.14f}},
             {2, "M. ORLOV", "GUNNERY CHIEF",
              "Former TOD Broadsword turret lead. Cuts weapon heat & cycle cooldown by 25%.",
-             3, 5200, false, {5.6f, 0.0f, 4.5f}, -1.60f, {0.22f, 0.34f, 0.48f}},
+             3, 5200, false, {5.1f, 0.0f, 8.6f}, 1.72f, {0.22f, 0.34f, 0.48f}},
             {3, "S. CHEN", "EW / SENSOR OFFICER",
              "Solstice stealth signals veteran. Sharpens passive IR/EM tracking & lock range.",
-             5, 9200, false, {-6.2f, 0.0f, 6.0f}, 1.45f, {0.34f, 0.44f, 0.36f}},
+             5, 9200, false, {-5.8f, 0.0f, 6.0f}, -1.45f, {0.34f, 0.44f, 0.36f}},
             {4, "R. KOWALSKI", "QUARTERMASTER",
              "FMC dock logistics boss. Streamlines SCU market transfers & fleet payroll.",
-             3, 4400, false, {5.4f, 0.0f, -8.0f}, -1.40f, {0.82f, 0.64f, 0.16f}}
+             3, 4400, false, {5.2f, 0.0f, -8.0f}, 1.48f, {0.82f, 0.64f, 0.16f}}
         };
     }
 

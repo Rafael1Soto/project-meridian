@@ -31,7 +31,11 @@ enum class MaterialId : int {
     RoverTire = 14,
     GlassCanopy = 15,
     PaintedAlloy = 16,
-    COUNT = 17
+    HumanSkin = 17,
+    HumanHair = 18,
+    BallisticFabric = 19,
+    HumanEye = 20,
+    COUNT = 21
 };
 
 struct PBRMaterialTextures {
@@ -156,8 +160,12 @@ private:
             case MaterialId::LunarRegolith:  buildLunarRegolith(out, 1024); break;
             case MaterialId::Hydroponics:    buildHydroponics(out, 1024); break;
             case MaterialId::RoverTire:      buildRoverTire(out, 512); break;
-            case MaterialId::GlassCanopy:    buildGlassCanopy(out, 512); break;
-            case MaterialId::PaintedAlloy:   buildPaintedAlloy(out, 1024); break;
+            case MaterialId::GlassCanopy:     buildGlassCanopy(out, 512); break;
+            case MaterialId::PaintedAlloy:    buildPaintedAlloy(out, 1024); break;
+            case MaterialId::HumanSkin:       buildHumanSkin(out, 1024); break;
+            case MaterialId::HumanHair:       buildHumanHair(out, 512); break;
+            case MaterialId::BallisticFabric: buildBallisticFabric(out, 1024); break;
+            case MaterialId::HumanEye:        buildHumanEye(out, 512); break;
             default: break;
         }
     }
@@ -880,6 +888,177 @@ private:
             }
         }
         dst.norm = heightToNormal(S, h, 2.4f);
+    }
+
+    // 18. Photorealistic Human Skin (Micro-Pores, Fine Epidermal Wrinkles, Subdermal Hemoglobin Variation)
+    static void buildHumanSkin(CpuTextureData& dst, int S) {
+        dst.size = S;
+        dst.alb.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.orm.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.em.assign(static_cast<size_t>(S) * S * 3, 0);
+        std::vector<float> h(static_cast<size_t>(S) * S);
+
+        for (int y = 0; y < S; ++y) {
+            float v = static_cast<float>(y) / S;
+            for (int x = 0; x < S; ++x) {
+                float u = static_cast<float>(x) / S;
+                // Multi-frequency biological skin structure: macro blotchiness, capillary warmth, fine micro-pores
+                float macro = noise::fbm2D(u * 6.0f, v * 6.0f, 4, 6, 4111u);
+                float vascular = noise::fbm2D(u * 14.0f + 1.3f, v * 14.0f + 2.7f, 3, 14, 4127u);
+                auto poreCell = noise::voronoi2D(u * 64.0f, v * 64.0f, 64, 4139u);
+                auto fineCell = noise::voronoi2D(u * 128.0f, v * 128.0f, 128, 4153u);
+                float porePit = 1.0f - smoothstep(0.06f, 0.24f, poreCell.f1);
+                float crease = 1.0f - smoothstep(0.02f, 0.14f, fineCell.f2 - fineCell.f1);
+                float freckle = smoothstep(0.79f, 0.90f, noise::fbm2D(u * 26.0f, v * 26.0f, 3, 26, 4177u));
+
+                // Neutral bright base so per-NPC skinTone tint multiplies cleanly without muddiness
+                Vec3 base(0.955f, 0.935f, 0.922f);
+                base.x += (vascular - 0.5f) * 0.045f;
+                base.y -= (vascular - 0.5f) * 0.028f + freckle * 0.06f;
+                base.z -= (vascular - 0.5f) * 0.035f + freckle * 0.09f;
+                base *= (0.95f + 0.08f * macro) * (1.0f - porePit * 0.045f - crease * 0.025f);
+
+                h[static_cast<size_t>(y) * S + x] = 0.58f - porePit * 0.14f - crease * 0.065f + (macro - 0.5f) * 0.04f;
+                size_t i = (static_cast<size_t>(y) * S + x) * 3;
+                dst.alb[i + 0] = toByte(base.x);
+                dst.alb[i + 1] = toByte(base.y);
+                dst.alb[i + 2] = toByte(base.z);
+                dst.orm[i + 0] = toByte(clamp(0.92f - porePit * 0.16f - crease * 0.08f, 0.65f, 1.0f));
+                dst.orm[i + 1] = toByte(clamp(0.44f + (macro - 0.5f) * 0.12f + porePit * 0.10f, 0.30f, 0.66f));
+                dst.orm[i + 2] = toByte(0.0f);
+            }
+        }
+        dst.norm = heightToNormal(S, h, 2.2f);
+    }
+
+    // 19. Anisotropic Human Hair Strands (Directional Fibrous Normals + Root-to-Tip Variation)
+    static void buildHumanHair(CpuTextureData& dst, int S) {
+        dst.size = S;
+        dst.alb.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.orm.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.em.assign(static_cast<size_t>(S) * S * 3, 0);
+        std::vector<float> h(static_cast<size_t>(S) * S);
+
+        for (int y = 0; y < S; ++y) {
+            float v = static_cast<float>(y) / S;
+            for (int x = 0; x < S; ++x) {
+                float u = static_cast<float>(x) / S;
+                float wave = std::sin(v * 6.28318f * 2.0f + u * 12.566f) * 0.015f;
+                float clump = noise::fbm2D((u + wave) * 28.0f, v * 4.0f, 3, 28, 4327u);
+                float strand = noise::fbm2D((u + wave) * 140.0f, v * 8.0f, 3, 140, 4339u);
+                float fine = 0.5f + 0.5f * std::sin(((u + wave) * 240.0f + clump * 2.5f) * 6.28318f);
+                float lum = clamp(0.62f + 0.26f * clump + 0.16f * strand + 0.08f * fine, 0.35f, 1.0f);
+                // Slight root-to-tip sheen darkening
+                float rootAO = 0.78f + 0.22f * smoothstep(0.0f, 0.30f, v);
+
+                h[static_cast<size_t>(y) * S + x] = 0.25f + 0.45f * clump + 0.25f * strand + 0.08f * fine;
+                size_t i = (static_cast<size_t>(y) * S + x) * 3;
+                dst.alb[i + 0] = toByte(lum * rootAO);
+                dst.alb[i + 1] = toByte(lum * rootAO * 0.98f);
+                dst.alb[i + 2] = toByte(lum * rootAO * 0.96f);
+                dst.orm[i + 0] = toByte(clamp(0.55f + 0.45f * clump * rootAO, 0.35f, 1.0f));
+                dst.orm[i + 1] = toByte(clamp(0.32f + 0.20f * (1.0f - strand), 0.24f, 0.58f));
+                dst.orm[i + 2] = toByte(0.05f);
+            }
+        }
+        dst.norm = heightToNormal(S, h, 4.5f);
+    }
+
+    // 20. High-Detail Ballistic Ripstop / Cordura Flightsuit & Tactical Cloth Weave
+    static void buildBallisticFabric(CpuTextureData& dst, int S) {
+        dst.size = S;
+        dst.alb.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.orm.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.em.assign(static_cast<size_t>(S) * S * 3, 0);
+        std::vector<float> h(static_cast<size_t>(S) * S);
+
+        for (int y = 0; y < S; ++y) {
+            float v = static_cast<float>(y) / S;
+            for (int x = 0; x < S; ++x) {
+                float u = static_cast<float>(x) / S;
+                // Micro Cordura twill weave + ripstop reinforcement grid + soft cloth folds
+                float twill = 0.5f + 0.5f * std::sin((u * 192.0f + v * 192.0f) * 6.28318f);
+                float cross = 0.5f + 0.5f * std::sin((u * 192.0f - v * 192.0f) * 6.28318f);
+                float weave = 0.5f * (twill + cross);
+
+                float gx = std::fabs(std::fmod(u * 24.0f, 1.0f) - 0.5f);
+                float gy = std::fabs(std::fmod(v * 24.0f, 1.0f) - 0.5f);
+                float ripGrid = (1.0f - smoothstep(0.02f, 0.06f, gx)) + (1.0f - smoothstep(0.02f, 0.06f, gy));
+                ripGrid = clamp(ripGrid, 0.0f, 1.0f);
+
+                // Stitched panel seam lines
+                float seam = 1.0f - smoothstep(0.004f, 0.014f, std::fabs(std::fmod(u * 2.0f, 1.0f) - 0.5f));
+                float stitch = seam * (0.5f + 0.5f * std::sin(v * 90.0f * 6.28318f));
+                float fold = noise::fbm2D(u * 5.0f, v * 5.0f, 4, 5, 4517u);
+                float wear = noise::fbm2D(u * 12.0f + 4.1f, v * 12.0f + 1.9f, 3, 12, 4549u);
+
+                float lum = clamp(0.84f + 0.14f * fold + 0.04f * weave + 0.04f * ripGrid - seam * 0.18f + stitch * 0.09f, 0.45f, 1.0f);
+                lum *= (0.94f + 0.08f * wear);
+
+                h[static_cast<size_t>(y) * S + x] = 0.45f + 0.16f * fold + 0.05f * weave + 0.07f * ripGrid - seam * 0.16f + stitch * 0.12f;
+                size_t i = (static_cast<size_t>(y) * S + x) * 3;
+                dst.alb[i + 0] = toByte(lum);
+                dst.alb[i + 1] = toByte(lum * 0.995f);
+                dst.alb[i + 2] = toByte(lum * 0.99f);
+                dst.orm[i + 0] = toByte(clamp(0.76f + 0.22f * fold - seam * 0.28f, 0.35f, 1.0f));
+                dst.orm[i + 1] = toByte(clamp(0.76f + 0.14f * (1.0f - wear) - ripGrid * 0.06f, 0.58f, 0.94f));
+                dst.orm[i + 2] = toByte(0.03f);
+            }
+        }
+        dst.norm = heightToNormal(S, h, 3.6f);
+    }
+
+    // 21. Photorealistic Human Eye (White Sclera, Limbal Ring, Radial Iris Fibers & Dark Pupil)
+    // UV mapping: centered on front pole (u=0.5, v=0.5) so eye geometry maps cleanly!
+    static void buildHumanEye(CpuTextureData& dst, int S) {
+        dst.size = S;
+        dst.alb.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.orm.assign(static_cast<size_t>(S) * S * 3, 0);
+        dst.em.assign(static_cast<size_t>(S) * S * 3, 0);
+        std::vector<float> h(static_cast<size_t>(S) * S, 0.5f);
+
+        for (int y = 0; y < S; ++y) {
+            float v = static_cast<float>(y) / S;
+            for (int x = 0; x < S; ++x) {
+                float u = static_cast<float>(x) / S;
+                float dx = u - 0.5f;
+                float dy = v - 0.5f;
+                float r = std::sqrt(dx * dx + dy * dy);
+                float ang = std::atan2(dy, dx);
+
+                // Sclera with ultra-subtle vascular warmth toward the edges
+                float vein = smoothstep(0.62f, 0.85f, noise::fbm2D(u * 14.0f, v * 14.0f, 3, 14, 4703u));
+                Vec3 sclera = lerp(Vec3(0.93f, 0.91f, 0.89f), Vec3(0.86f, 0.72f, 0.70f), smoothstep(0.24f, 0.46f, r) * (0.35f + 0.65f * vein));
+
+                // Iris: radial crypt fibers + bright collarette + dark limbal ring
+                float radialFibers = 0.5f + 0.5f * std::sin(ang * 42.0f + noise::fbm2D(std::cos(ang) * 4.0f + 5.0f, std::sin(ang) * 4.0f + 5.0f, 3, 12, 4721u) * 5.0f);
+                float fineSpokes = 0.5f + 0.5f * std::sin(ang * 96.0f + r * 30.0f);
+                float collarette = 1.0f - smoothstep(0.01f, 0.055f, std::fabs(r - 0.125f));
+                float limbal = smoothstep(0.165f, 0.215f, r) * (1.0f - smoothstep(0.215f, 0.238f, r));
+
+                // Neutral grayscale iris luminance so per-NPC vertex color / tint picks exact iris hue!
+                float irisLum = clamp(0.48f + 0.34f * radialFibers + 0.14f * fineSpokes + 0.20f * collarette, 0.22f, 1.0f);
+                Vec3 irisCol = Vec3(irisLum, irisLum, irisLum) * (1.0f - limbal * 0.72f);
+
+                // Pupil (jet black center)
+                float pupilMask = 1.0f - smoothstep(0.068f, 0.082f, r);
+                float irisMask = 1.0f - smoothstep(0.218f, 0.236f, r);
+
+                Vec3 col = lerp(sclera, irisCol, irisMask);
+                col = lerp(col, Vec3(0.015f, 0.015f, 0.018f), pupilMask);
+
+                // Corneal bulge height
+                h[static_cast<size_t>(y) * S + x] = 0.5f + (1.0f - smoothstep(0.0f, 0.23f, r)) * 0.22f;
+                size_t i = (static_cast<size_t>(y) * S + x) * 3;
+                dst.alb[i + 0] = toByte(col.x);
+                dst.alb[i + 1] = toByte(col.y);
+                dst.alb[i + 2] = toByte(col.z);
+                dst.orm[i + 0] = toByte(1.0f - limbal * 0.25f);
+                dst.orm[i + 1] = toByte(0.045f); // Wet glass cornea
+                dst.orm[i + 2] = toByte(0.0f);
+            }
+        }
+        dst.norm = heightToNormal(S, h, 1.4f);
     }
 };
 
