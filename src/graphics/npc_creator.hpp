@@ -5,11 +5,13 @@
 #include "../sim/gear_fps.hpp"
 #include "gl_loader.hpp"
 #include "mesh_builder.hpp"
+#include "npc_anatomy.hpp"
 #include "proc_textures.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,9 +21,10 @@ namespace meridian {
 // ============================================================================
 //  PROJECT MERIDIAN — STREAMLINED PHOTOREALISTIC NPC RENDERER & CREATOR
 //  Pure C++20 + OpenGL 3.3 Core:
-//  - Parametric high-resolution anatomical head/face sculpting (sockets, nose,
-//    lips, brow, jaw, ears, wet cornea eyeballs, sculpted eyebrows & hair)
-//  - Smooth superellipse multi-ring organic body & clothing lofting
+//  - Signed-distance-field anatomical sculpting (skull, orbits, eyelids, nose,
+//    lips, ears, hands, boots) meshed with sparse Surface Nets + Newton projection
+//  - Wet corneal eyeballs, strand-card brows & lashes, flow-mapped hair volumes
+//  - Draped SDF garments & face/neck skin GPU-skinned to the rig (4 weights/vertex)
 //  - 18-bone hierarchical skeletal rig with real-time breathing, contrapposto,
 //    head tracking, and role-specific poses
 //  - Layered NASA-punk outfits, 19 canonical armor mappings, clear polycarbonate
@@ -232,9 +235,15 @@ struct BonePartBinding {
 };
 
 struct NpcAsset {
+    struct SkinnedPart {
+        MeshPart part;
+        GLuint skinVbo = 0; // bone indices + weights (attribs 5/6)
+    };
     NpcRecipe recipe;
     std::vector<BonePartBinding> opaqueParts;
     std::vector<BonePartBinding> transparentParts; // Clear polycarbonate helmet domes
+    std::vector<SkinnedPart> skinnedParts;          // GPU-skinned skin & garments
+    std::array<Mat4, 19> bindInv{};                 // inverse bind matrices
 
     void destroy() {
         auto freeList = [](std::vector<BonePartBinding>& list) {
@@ -248,989 +257,824 @@ struct NpcAsset {
         };
         freeList(opaqueParts);
         freeList(transparentParts);
+        for (auto& s : skinnedParts) {
+            if (s.part.vao) gl::fn.DeleteVertexArrays(1, &s.part.vao);
+            if (s.part.vbo) gl::fn.DeleteBuffers(1, &s.part.vbo);
+            if (s.part.ebo) gl::fn.DeleteBuffers(1, &s.part.ebo);
+            if (s.skinVbo) gl::fn.DeleteBuffers(1, &s.skinVbo);
+        }
+        skinnedParts.clear();
     }
 };
 
 // ============================================================================
-//  ORGANIC ANATOMICAL & HARD-SURFACE CHARACTER GEOMETRY BUILDER
+//  SDF-SCULPTED PHOTOREAL CHARACTER BUILDER
+//  Every organic surface (head, face, neck, hair, beard, hands, garments, boots,
+//  armour) is sculpted as a signed distance field in npc_anatomy.hpp, meshed
+//  with Surface Nets + Newton projection, painted per-vertex (pigment, cavity
+//  AO, flow UVs) and either GPU-skinned (skin & cloth) or rigidly bound to a bone.
 // ============================================================================
-struct OrganicLoftRing {
-    Vec3 center;
-    float rx = 0.08f;         // Half-width along X
-    float rz = 0.08f;         // Half-depth along Z
-    float superExp = 2.0f;    // 2.0 = ellipse, 2.6 = muscular squared, 1.7 = soft diamond
-    float frontBulge = 0.0f;  // Extra -Z projection (chest, knee, chin)
-    float backBulge = 0.0f;   // Extra +Z projection (glutes, calves, trapezius)
-    float creaseAmp = 0.0f;   // Subtle fabric fold / Nomex baffle ripple
-    float creaseFreq = 6.0f;
-    float vCoord = 0.0f;
-    Vec4 color = {1, 1, 1, 0};
-};
-
 class NpcMeshSculptor {
 public:
-    // Recompute smooth area-weighted vertex normals & tangents over a vertex range
-    static void recomputeSmoothNormals(RawMeshBuilder& b, size_t vStart, size_t idxStart) {
-        for (size_t i = vStart; i < b.verts.size(); ++i) {
-            b.verts[i].normal = {0, 0, 0};
-            b.verts[i].tangent = {0, 0, 0, 1};
-        }
-        for (size_t i = idxStart; i + 2 < b.indices.size(); i += 3) {
-            uint32_t i0 = b.indices[i], i1 = b.indices[i + 1], i2 = b.indices[i + 2];
-            const Vec3& p0 = b.verts[i0].pos;
-            const Vec3& p1 = b.verts[i1].pos;
-            const Vec3& p2 = b.verts[i2].pos;
-            Vec3 e1 = p1 - p0;
-            Vec3 e2 = p2 - p0;
-            Vec3 fn = e1.cross(e2); // Area-weighted!
-            b.verts[i0].normal += fn;
-            b.verts[i1].normal += fn;
-            b.verts[i2].normal += fn;
-
-            Vec2 duv1 = b.verts[i1].uv - b.verts[i0].uv;
-            Vec2 duv2 = b.verts[i2].uv - b.verts[i0].uv;
-            float det = duv1.x * duv2.y - duv2.x * duv1.y;
-            if (std::fabs(det) > 1e-7f) {
-                float inv = 1.0f / det;
-                Vec3 tang = (e1 * duv2.y - e2 * duv1.y) * inv;
-                b.verts[i0].tangent.x += tang.x; b.verts[i0].tangent.y += tang.y; b.verts[i0].tangent.z += tang.z;
-                b.verts[i1].tangent.x += tang.x; b.verts[i1].tangent.y += tang.y; b.verts[i1].tangent.z += tang.z;
-                b.verts[i2].tangent.x += tang.x; b.verts[i2].tangent.y += tang.y; b.verts[i2].tangent.z += tang.z;
-            }
-        }
-        for (size_t i = vStart; i < b.verts.size(); ++i) {
-            Vec3 n = b.verts[i].normal.lengthSq() > 1e-10f ? b.verts[i].normal.normalized() : Vec3{0, 1, 0};
-            b.verts[i].normal = n;
-            Vec3 t{b.verts[i].tangent.x, b.verts[i].tangent.y, b.verts[i].tangent.z};
-            t = t - n * n.dot(t);
-            if (t.lengthSq() > 1e-8f) {
-                t = t.normalized();
-                b.verts[i].tangent = {t.x, t.y, t.z, 1.0f};
-            } else {
-                b.verts[i].tangent = RawMeshBuilder::computeTangentForNormal(n);
-            }
-        }
+    struct Res {
+        float head, hair, hand, cloth, boot, plate;
+    };
+    // detail 1 = hero (studio / named crew close-ups), 0 = background extras
+    static Res resolution(float detail) {
+        float d = clamp(detail, 0.0f, 1.0f);
+        return {lerp(0.0024f, 0.0015f, d), lerp(0.0028f, 0.0017f, d), lerp(0.0021f, 0.0012f, d),
+                lerp(0.0085f, 0.0046f, d), lerp(0.0048f, 0.0032f, d), lerp(0.0048f, 0.0034f, d)};
     }
 
-    // Smooth anatomical multi-ring lofted mesh (limbs, torso, neck, boots, jackets, pressure bellows!)
-    static void addOrganicLoft(RawMeshBuilder& b, const std::vector<OrganicLoftRing>& rings,
-                               int radialSegs = 22, bool capBottom = true, bool capTop = true,
-                               float uRepeat = 1.0f) {
-        if (rings.size() < 2) return;
-        size_t vStart = b.verts.size();
-        size_t idxStart = b.indices.size();
-        int cols = radialSegs + 1;
-
-        for (size_t r = 0; r < rings.size(); ++r) {
-            const auto& rg = rings[r];
-            float pInv = 2.0f / std::max(0.8f, rg.superExp);
-            for (int s = 0; s <= radialSegs; ++s) {
-                float uFrac = static_cast<float>(s) / radialSegs;
-                float ang = uFrac * (2.0f * PIf); // 0 = +X, PI/2 = +Z (back), PI = -X, 3PI/2 = -Z (front)
-                float ca = std::cos(ang);
-                float sa = std::sin(ang);
-                float sx = (ca >= 0.0f ? 1.0f : -1.0f) * std::pow(std::fabs(ca), pInv);
-                float sz = (sa >= 0.0f ? 1.0f : -1.0f) * std::pow(std::fabs(sa), pInv);
-
-                float x = sx * rg.rx;
-                float z = sz * rg.rz;
-                // Anterior (-Z) and posterior (+Z) anatomical fullness
-                if (sa < 0.0f) z -= (-sa) * (-sa) * rg.frontBulge;
-                else z += sa * sa * rg.backBulge;
-
-                if (rg.creaseAmp > 0.0f) {
-                    float rip = 1.0f + rg.creaseAmp * std::sin(ang * rg.creaseFreq + static_cast<float>(r) * 1.15f);
-                    x *= rip;
-                    z *= rip;
-                }
-
-                Vec3 pos = rg.center + Vec3{x, 0.0f, z};
-                b.verts.push_back({pos, {0, 1, 0}, {uFrac * uRepeat, rg.vCoord}, {1, 0, 0, 1}, rg.color});
-            }
-        }
-
-        // Outward-facing side quads (checked: ang increases +X -> +Z, going up rings => CCW outward!)
-        for (size_t r = 0; r + 1 < rings.size(); ++r) {
-            for (int s = 0; s < radialSegs; ++s) {
-                uint32_t a = static_cast<uint32_t>(vStart + r * cols + s);
-                uint32_t c = static_cast<uint32_t>(vStart + r * cols + s + 1);
-                uint32_t d = static_cast<uint32_t>(vStart + (r + 1) * cols + s + 1);
-                uint32_t e = static_cast<uint32_t>(vStart + (r + 1) * cols + s);
-                // Ensure outward winding based on vertical direction
-                bool goingUp = (rings.back().center.y >= rings.front().center.y);
-                if (goingUp) {
-                    b.indices.push_back(a); b.indices.push_back(e); b.indices.push_back(d);
-                    b.indices.push_back(a); b.indices.push_back(d); b.indices.push_back(c);
-                } else {
-                    b.indices.push_back(a); b.indices.push_back(d); b.indices.push_back(e);
-                    b.indices.push_back(a); b.indices.push_back(c); b.indices.push_back(d);
-                }
-            }
-        }
-
-        if (capBottom) {
-            uint32_t centerIdx = static_cast<uint32_t>(b.verts.size());
-            const auto& rg = rings.front();
-            b.verts.push_back({rg.center, {0, -1, 0}, {0.5f, rg.vCoord}, {1, 0, 0, 1}, rg.color});
-            bool goingUp = (rings.back().center.y >= rings.front().center.y);
-            for (int s = 0; s < radialSegs; ++s) {
-                uint32_t i0 = static_cast<uint32_t>(vStart + s);
-                uint32_t i1 = static_cast<uint32_t>(vStart + s + 1);
-                if (goingUp) {
-                    b.indices.push_back(centerIdx); b.indices.push_back(i0); b.indices.push_back(i1);
-                } else {
-                    b.indices.push_back(centerIdx); b.indices.push_back(i1); b.indices.push_back(i0);
-                }
-            }
-        }
-        if (capTop) {
-            uint32_t centerIdx = static_cast<uint32_t>(b.verts.size());
-            const auto& rg = rings.back();
-            size_t topRow = vStart + (rings.size() - 1) * cols;
-            b.verts.push_back({rg.center, {0, 1, 0}, {0.5f, rg.vCoord}, {1, 0, 0, 1}, rg.color});
-            bool goingUp = (rings.back().center.y >= rings.front().center.y);
-            for (int s = 0; s < radialSegs; ++s) {
-                uint32_t i0 = static_cast<uint32_t>(topRow + s);
-                uint32_t i1 = static_cast<uint32_t>(topRow + s + 1);
-                if (goingUp) {
-                    b.indices.push_back(centerIdx); b.indices.push_back(i1); b.indices.push_back(i0);
-                } else {
-                    b.indices.push_back(centerIdx); b.indices.push_back(i0); b.indices.push_back(i1);
-                }
-            }
-        }
-
-        recomputeSmoothNormals(b, vStart, idxStart);
+    static AnatomyParams anatomyFor(const NpcRecipe& r) {
+        AnatomyParams ap;
+        ap.slim = clamp(r.buildSlimness, 0.0f, 1.0f);
+        ap.masc = 1.0f - ap.slim;
+        ap.jaw = r.jawWidth;
+        ap.cheek = r.cheekHeight;
+        ap.hairStyle = r.hairStyle;
+        ap.facialHair = r.facialHair;
+        uint32_t h = 2166136261u;
+        for (char c : r.displayName) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+        ap.seed = h;
+        return ap;
     }
 
-    // Smooth corrugated pressure-suit accordion bellows along Y between y0 and y1
-    static void addAccordionJoint(RawMeshBuilder& b, float y0, float y1, float rMin, float rMax, int ribs = 4) {
-        std::vector<OrganicLoftRing> rings;
-        int steps = ribs * 4 + 1;
-        for (int i = 0; i <= steps; ++i) {
-            float t = static_cast<float>(i) / steps;
-            float wave = 0.5f - 0.5f * std::cos(t * ribs * (2.0f * PIf));
-            float r = lerp(rMin, rMax, wave);
-            rings.push_back({{0, lerp(y0, y1, t), 0}, r, r * 0.96f, 2.0f, 0, 0, 0, 0, t * 2.0f});
-        }
-        addOrganicLoft(b, rings, 18, false, false, 1.5f);
+    // ---------------------------------------------------------------- upload helpers
+    static void emitRigid(NpcAsset& a, NpcBone bone, const RawMeshBuilder& b, MaterialId mat, const Vec3& tint,
+                          float rough = 1.0f, float metal = 1.0f, float normStr = 1.0f, const Vec3& emCol = {0, 0, 0},
+                          float emBoost = 1.0f, float uvSc = 1.0f, int flags = 0, bool transparent = false) {
+        if (b.indices.empty()) return;
+        MeshPart p = b.upload(mat, tint, rough, metal, normStr, emCol, emBoost, uvSc, false, false, -1, 0, flags);
+        if (transparent) a.transparentParts.push_back({bone, p});
+        else a.opaqueParts.push_back({bone, p});
     }
 
-    // High-resolution Parametric Sculpted Human Head & Face (faces -Z, origin at skull/neck pivot)
-    // Includes cranium, brow ridge, recessed orbital sockets, eyelids, nasal bridge/tip/nostrils,
-    // zygomatic cheekbones, philtrum, sculpted upper/lower lips, jawline, chin, and anatomically shaded vertex tones!
-    static void addSculptedHumanHead(RawMeshBuilder& skin, RawMeshBuilder& eyes, RawMeshBuilder& brows,
-                                     const NpcRecipe& rec) {
-        const int stacks = 64;
-        const int slices = 64;
-        size_t vStart = skin.verts.size();
-        size_t idxStart = skin.indices.size();
+    static void emitSkinned(NpcAsset& a, const RawMeshBuilder& b, const std::vector<SkinWeights>& w, MaterialId mat,
+                            const Vec3& tint, float rough, float metal, float normStr, float uvSc, int flags) {
+        if (b.indices.empty() || w.size() != b.verts.size()) return;
+        MeshPart p = b.upload(mat, tint, rough, metal, normStr, {0, 0, 0}, 1.0f, uvSc, false, false, -1, 0, flags);
+        std::vector<float> data(b.verts.size() * 8);
+        for (size_t i = 0; i < w.size(); ++i)
+            for (int k = 0; k < 4; ++k) {
+                data[i * 8 + k] = w[i].idx[k];
+                data[i * 8 + 4 + k] = w[i].w[k];
+            }
+        GLuint vbo = 0;
+        gl::fn.GenBuffers(1, &vbo);
+        gl::fn.BindVertexArray(p.vao);
+        gl::fn.BindBuffer(GL_ARRAY_BUFFER, vbo);
+        gl::fn.BufferData(GL_ARRAY_BUFFER, data.size() * sizeof(float), data.data(), GL_STATIC_DRAW);
+        gl::fn.EnableVertexAttribArray(5);
+        gl::fn.VertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)0);
+        gl::fn.EnableVertexAttribArray(6);
+        gl::fn.VertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float), (void*)(4 * sizeof(float)));
+        gl::fn.BindVertexArray(0);
+        a.skinnedParts.push_back({p, vbo});
+    }
 
-        float masc = 1.0f - clamp(rec.buildSlimness, 0.0f, 1.0f); // 1 = masculine, 0 = feminine/slender
-        float jawW = lerp(0.84f, 1.08f, rec.jawWidth) * lerp(0.90f, 1.05f, masc);
-        float cheekProm = lerp(0.75f, 1.25f, rec.cheekHeight);
+    // Scale-normalised SDF cavity occlusion (robust to non-Euclidean smooth-union fields)
+    template <class F>
+    static float sdfAO(const F& f, const Vec3& p, const Vec3& n, float h0, float strength) {
+        float slope = std::max(f(p + n * (h0 * 0.5f)) / (h0 * 0.5f), 0.25f);
+        float occ = 0.0f;
+        for (int i = 1; i <= 3; ++i) {
+            float h = h0 * static_cast<float>(i);
+            occ += (h * slope - f(p + n * h)) / static_cast<float>(i);
+        }
+        return clamp(1.0f - occ * strength, 0.35f, 1.0f);
+    }
+    static float vc(float linear) { return std::pow(std::max(linear, 0.0f), 1.0f / 1.8f); }
 
-        auto gauss = [](float x, float y, float x0, float y0, float sx, float sy) {
-            float dx = (x - x0) / sx;
-            float dy = (y - y0) / sy;
-            return std::exp(-0.5f * (dx * dx + dy * dy));
+    // Mesh an SDF in bind space and bind it rigidly to one bone
+    template <class F>
+    static void buildRigidSdf(NpcAsset& asset, NpcBone bone, const HumanBindPose& bp, const F& f, const Vec3& bmin,
+                              const Vec3& bmax, float cell, MaterialId mat, const Vec3& tint, float rough, float metal,
+                              float normStr, float uvSc, int flags) {
+        sdf::SdfMesh m = sdf::polygonize(f, bmin, bmax, cell);
+        if (m.empty()) return;
+        RawMeshBuilder b;
+        appendSdfMesh(b, m, [&](Vertex& v) {
+            float ao = sdfAO(f, v.pos, v.normal, 0.004f, 28.0f);
+            v.color = {ao, ao, ao, 0.0f};
+        });
+        transformBuilder(b, 0, bp.inv[static_cast<size_t>(bone)]);
+        emitRigid(asset, bone, b, mat, tint, rough, metal, normStr, {0, 0, 0}, 1.0f, uvSc, flags | 128);
+    }
+
+    // Mesh a garment SDF in bind space and GPU-skin it to the body capsules
+    template <class F>
+    static void buildGarment(NpcAsset& asset, const F& g, const Vec3& bmin, const Vec3& bmax, float cell,
+                             const std::vector<BoneCapsule>& caps, MaterialId mat, const Vec3& tint, float rough,
+                             float normStr, float uvSc, int flags) {
+        sdf::SdfMesh m = sdf::polygonize(g, bmin, bmax, cell);
+        if (m.empty()) return;
+        RawMeshBuilder b;
+        appendSdfMesh(b, m, [&](Vertex& v) {
+            float ao = sdfAO(g, v.pos, v.normal, std::max(cell * 1.3f, 0.006f), 22.0f);
+            float c = vc(ao);
+            v.color = {c, c, c, 0.0f};
+        });
+        std::vector<SkinWeights> w(b.verts.size());
+        sdf::parallelFor(static_cast<int>(b.verts.size()), [&](int i) { w[static_cast<size_t>(i)] = capsuleWeights(b.verts[static_cast<size_t>(i)].pos, caps); });
+        emitSkinned(asset, b, w, mat, tint, rough, 0.15f, normStr, uvSc, flags | 128);
+    }
+
+    // ---------------------------------------------------------------- eyes, brows & lashes
+    static void addEyeball(RawMeshBuilder& b, const HeadSculpt& head, float side) {
+        const int S = 30, R = 40;
+        const Vec3 c{head.eyeC.x * side, head.eyeC.y, head.eyeC.z};
+        const float r0 = head.eyeR - 0.00012f;
+        auto posAt = [&](float th, float ph) {
+            Vec3 d{std::sin(th) * std::cos(ph), std::sin(th) * std::sin(ph), -std::cos(th)};
+            float k = 1.0f - smoothstep(0.0f, 0.62f, th);
+            return c + d * (r0 + 0.00105f * k * k); // corneal bulge over the iris
         };
-
-        const Vec3 headCenter{0.0f, 0.116f, 0.006f};
-
-        for (int i = 0; i <= stacks; ++i) {
-            float v = static_cast<float>(i) / stacks;
-            float phi = v * PIf;
-            float sp = std::sin(phi);
-            float cp = std::cos(phi);
-
-            for (int j = 0; j <= slices; ++j) {
-                float u = static_cast<float>(j) / slices;
-                float theta = (u - 0.5f) * (2.0f * PIf);
-                float st = std::sin(theta);
-                float ct = std::cos(theta);
-
-                float yNorm = cp;
-                float jawTaper = (yNorm < 0.0f) ? lerp(1.0f, 0.56f * jawW, clamp(-yNorm * 1.10f, 0.0f, 1.0f)) : 1.0f;
-                float templePinch = 1.0f - 0.055f * gauss(std::fabs(theta), yNorm, 1.08f, 0.28f, 0.34f, 0.28f);
-
-                float rx = 0.0805f * jawTaper * templePinch * lerp(0.95f, 1.05f, masc);
-                float ry = 0.1135f;
-                float rz = 0.0965f;
-
-                float occiput = (ct < 0.0f) ? (1.0f + 0.075f * (-ct) * smoothstep(-0.35f, 0.35f, yNorm)) : 1.0f;
-                float x = rx * sp * st;
-                float y = ry * cp;
-                float z = -rz * sp * ct * occiput;
-
-                float frontMask = smoothstep(-0.15f, 0.55f, ct);
-                if (frontMask > 0.001f) {
-                    float ax = std::fabs(x);
-                    float brow = gauss(ax, y, 0.025f, 0.030f, 0.025f, 0.0095f) * (0.0065f + 0.0045f * masc);
-                    float glabella = gauss(ax, y, 0.0f, 0.027f, 0.012f, 0.0095f) * (0.0042f + 0.0025f * masc);
-
-                    // Sculpted orbital cavity + organic almond upper/lower eyelid hoods directly in the 64x64 mesh!
-                    float socket = gauss(ax, y, 0.0305f, 0.0105f, 0.0155f, 0.0120f) * 0.0175f;
-                    float upperLid = gauss(ax, y, 0.0305f, 0.0182f, 0.0145f, 0.0048f) * 0.0105f;
-                    float lowerLid = gauss(ax, y, 0.0305f, 0.0028f, 0.0130f, 0.0042f) * 0.0068f;
-
-                    // Defined anatomical nose
-                    float noseBridge = gauss(ax, y, 0.0f, 0.009f, 0.0085f, 0.019f) * 0.0185f;
-                    float noseTip = gauss(ax, y, 0.0f, -0.0155f, 0.0098f, 0.0098f) * 0.0235f;
-                    float noseWings = gauss(ax, y, 0.0128f, -0.0188f, 0.0068f, 0.0062f) * 0.0115f;
-                    float nostrilPit = gauss(ax, y, 0.0072f, -0.0248f, 0.0042f, 0.0032f) * 0.0085f;
-
-                    // Cheekbones & buccal contour
-                    float cheekBone = gauss(ax, y, 0.044f, -0.004f, 0.020f, 0.015f) * (0.0095f * cheekProm);
-                    float cheekHollow = gauss(ax, y, 0.041f, -0.035f, 0.017f, 0.016f) * (0.0050f + 0.0022f * masc);
-
-                    // Philtrum & Cupid's bow sculpted lips
-                    float philtrum = gauss(ax, y, 0.0f, -0.031f, 0.0048f, 0.0068f) * 0.0032f;
-                    float mouthMound = gauss(ax, y, 0.0f, -0.046f, 0.025f, 0.015f) * 0.0088f;
-                    float lipWidth = 0.0188f;
-                    float cupidDip = 1.0f - 0.30f * gauss(ax, y, 0.0f, -0.0415f, 0.0042f, 0.0048f);
-                    float upperLip = gauss(ax, y, 0.0f, -0.0415f, lipWidth, 0.0042f) * 0.0084f * cupidDip;
-                    float mouthLine = gauss(ax, y, 0.0f, -0.0468f, lipWidth * 1.05f, 0.0020f) * 0.0078f;
-                    float lowerLip = gauss(ax, y, 0.0f, -0.0520f, lipWidth * 0.88f, 0.0048f) * 0.0088f;
-                    float lipCreaseBelow = gauss(ax, y, 0.0f, -0.0625f, 0.016f, 0.0055f) * 0.0054f;
-
-                    float chin = gauss(ax, y, 0.0f, -0.080f, 0.019f + 0.004f * masc, 0.014f) * (0.0125f + 0.0048f * masc);
-                    float jawCorner = gauss(ax, y, 0.054f, -0.056f, 0.016f, 0.018f) * (0.0058f + 0.0065f * masc);
-
-                    float dFwd = (brow + glabella - socket + upperLid + lowerLid +
-                                  noseBridge + noseTip + noseWings - nostrilPit +
-                                  cheekBone - cheekHollow - philtrum + mouthMound +
-                                  upperLip - mouthLine + lowerLip - lipCreaseBelow + chin) * frontMask;
-                    z -= dFwd;
-                    x += (x >= 0.0f ? 1.0f : -1.0f) * (cheekBone * 0.55f + jawCorner) * frontMask;
+        uint32_t base = static_cast<uint32_t>(b.verts.size());
+        for (int i = 0; i <= S; ++i) {
+            float th = 0.80f * PIf * std::pow(static_cast<float>(i) / S, 1.2f);
+            for (int j = 0; j <= R; ++j) {
+                float ph = 2.0f * PIf * static_cast<float>(j) / R;
+                Vec3 p = posAt(th, ph);
+                Vec3 d = (p - c).normalized();
+                Vec3 n = d;
+                if (i > 0) {
+                    Vec3 dth = posAt(th + 0.002f, ph) - posAt(th - 0.002f, ph);
+                    Vec3 dph = posAt(th, ph + 0.002f) - posAt(th, ph - 0.002f);
+                    Vec3 nn = dph.cross(dth);
+                    if (nn.lengthSq() > 1e-14f) n = nn.normalized();
+                    if (n.dot(d) < 0.0f) n = n * -1.0f;
                 }
+                float rUV = std::min(th * 0.435f, 0.5f);
+                Vec2 uv{0.5f + rUV * std::cos(ph), 0.5f + rUV * std::sin(ph)};
+                // Lid-margin occlusion, upper-lid shadow & pink canthi
+                Vec3 probe = p + d * 0.0018f;
+                float ao = smoothstep(-0.0004f, 0.0040f, head(probe));
+                float el = std::asin(clamp(d.y, -1.0f, 1.0f));
+                ao *= 1.0f - 0.30f * smoothstep(-0.05f, 0.32f, el);
+                ao = 0.30f + 0.70f * ao;
+                float az = std::atan2(d.x * side, -d.z);
+                float pink = smoothstep(0.42f, 0.95f, std::fabs(az));
+                Vec4 col{ao, ao * lerp(1.0f, 0.84f, pink), ao * lerp(1.0f, 0.80f, pink), 0.0f};
+                b.verts.push_back({p, n, uv, RawMeshBuilder::computeTangentForNormal(n), col});
+            }
+        }
+        for (int i = 0; i < S; ++i)
+            for (int j = 0; j < R; ++j) {
+                uint32_t a0 = base + i * (R + 1) + j, a1 = a0 + 1, b0 = a0 + (R + 1), b1 = b0 + 1;
+                auto tri = [&](uint32_t x, uint32_t y, uint32_t z) {
+                    Vec3 nn = (b.verts[y].pos - b.verts[x].pos).cross(b.verts[z].pos - b.verts[x].pos);
+                    if (nn.dot(b.verts[x].pos - c) < 0.0f) std::swap(y, z);
+                    b.indices.push_back(x); b.indices.push_back(y); b.indices.push_back(z);
+                };
+                if (i > 0) tri(a0, a1, b1);
+                tri(a0, b1, b0);
+            }
+    }
 
-                Vec3 vTint{1.0f, 1.0f, 1.0f};
-                if (frontMask > 0.05f) {
-                    float ax = std::fabs(x);
-                    float lipMask = clamp(gauss(ax, y, 0.0f, -0.0418f, 0.0165f, 0.0044f) +
-                                          gauss(ax, y, 0.0f, -0.0518f, 0.0150f, 0.0048f), 0.0f, 1.0f) * frontMask;
-                    vTint = lerp(vTint, Vec3{0.84f, 0.54f, 0.52f}, lipMask * 0.65f);
+    static float rnd(uint32_t& s) {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>((s >> 8) & 0xFFFFFFu) / 16777215.0f;
+    }
 
-                    float darkCrease = clamp(gauss(ax, y, 0.0f, -0.0468f, 0.019f, 0.0018f) * 0.58f +
-                                             gauss(ax, y, 0.0072f, -0.0248f, 0.0044f, 0.0034f) * 0.72f +
-                                             gauss(ax, y, 0.0305f, 0.0145f, 0.0145f, 0.0075f) * 0.24f, 0.0f, 0.78f) * frontMask;
-                    vTint *= (1.0f - darkCrease);
+    static void addBrows(RawMeshBuilder& b, const HeadSculpt& head, float masc, uint32_t seed, const Vec4& col) {
+        uint32_t s = seed * 7919u + 17u;
+        for (float side : {-1.0f, 1.0f}) {
+            const int N = 170;
+            for (int k = 0; k < N; ++k) {
+                float bt = std::pow(rnd(s), 0.85f);
+                float x = 0.0105f + bt * 0.046f;
+                float byc = 0.0236f + std::sin(bt * PIf) * lerp(0.0048f, 0.0034f, masc) - bt * 0.0020f;
+                float bh = lerp(0.0044f, 0.0017f, bt) * lerp(0.85f, 1.15f, masc);
+                float y = byc + (rnd(s) - 0.5f) * bh * 1.5f;
+                Vec3 root = sdf::marchToSurface(head, {side * x, y, -0.20f}, {0, 0, 1}, 0.3f);
+                Vec3 n = sdf::gradient(head, root, 0.0005f);
+                float up = lerp(0.95f, -0.18f, smoothstep(0.0f, 0.85f, bt)) + (rnd(s) - 0.5f) * 0.35f;
+                Vec3 g{side * (0.30f + 0.70f * smoothstep(0.02f, 0.30f, bt)), up, 0.0f};
+                g = (g - n * g.dot(n)).normalized();
+                float len = lerp(0.0055f, 0.0085f, rnd(s)) * (1.0f - 0.3f * bt);
+                Vec3 pts[4];
+                for (int i = 0; i < 4; ++i) {
+                    float f = static_cast<float>(i) / 3.0f;
+                    Vec3 p = root + g * (len * f);
+                    p -= sdf::gradient(head, p, 0.0005f) * head(p); // hug the brow ridge
+                    pts[i] = p + n * (0.00025f + 0.00055f * std::sin(f * PIf));
+                }
+                float shade = 0.75f + 0.35f * rnd(s);
+                addStrand(b, pts, 4, n, 0.00017f, false, {col.x * shade, col.y * shade, col.z * shade, 0.0f});
+            }
+        }
+    }
 
-                    float blush = clamp(gauss(ax, y, 0.040f, -0.005f, 0.022f, 0.018f) * 0.45f +
-                                        gauss(ax, y, 0.0f, -0.015f, 0.012f, 0.010f) * 0.35f, 0.0f, 1.0f) * frontMask;
-                    vTint.x *= (1.0f + 0.04f * blush);
-                    vTint.y *= (1.0f - 0.035f * blush);
-                    vTint.z *= (1.0f - 0.045f * blush);
-
-                    if (rec.facialHair >= 1 && y < -0.026f) {
-                        float jawZone = smoothstep(-0.026f, -0.036f, y) * (1.0f - smoothstep(0.056f, 0.072f, ax));
-                        float mouthCut = 1.0f - clamp(lipMask * 1.25f, 0.0f, 1.0f);
-                        float stub = jawZone * mouthCut * (rec.facialHair == 1 ? 0.26f : 0.36f);
-                        vTint = lerp(vTint, Vec3{0.56f, 0.54f, 0.53f}, stub);
+    static void addLashes(RawMeshBuilder& b, const HeadSculpt& head, uint32_t seed, const Vec4& col) {
+        uint32_t s = seed * 104729u + 3u;
+        for (float side : {-1.0f, 1.0f}) {
+            for (int lid = 0; lid < 2; ++lid) {
+                bool upper = lid == 0;
+                int N = upper ? 70 : 34;
+                for (int k = 0; k < N; ++k) {
+                    float t = (static_cast<float>(k) + rnd(s) * 0.8f) / N;
+                    float az = lerp(-0.92f, 1.02f, t);
+                    float el = upper ? HeadSculpt::upperEl(az) : HeadSculpt::lowerEl(az);
+                    Vec3 dE{std::sin(az) * std::cos(el), std::sin(el), -std::cos(az) * std::cos(el)};
+                    Vec3 root = head.eyeC + dE * (head.eyeR + 0.0026f);
+                    float bell = std::sin(clamp(t, 0.0f, 1.0f) * PIf);
+                    float len = upper ? lerp(0.0045f, 0.0098f, bell) : lerp(0.0025f, 0.0052f, bell);
+                    len *= 0.85f + 0.3f * rnd(s);
+                    Vec3 upv{0.0f, upper ? 1.0f : -1.0f, 0.0f};
+                    Vec3 out = (dE * 0.55f + Vec3{0.0f, 0.0f, -0.45f} + Vec3{0.12f * (t - 0.4f), 0.0f, 0.0f}).normalized();
+                    Vec3 pts[5];
+                    for (int i = 0; i < 5; ++i) {
+                        float f = static_cast<float>(i) / 4.0f;
+                        Vec3 p = root + out * (len * f) + upv * (len * 0.62f * f * f);
+                        pts[i] = {p.x * side, p.y, p.z};
                     }
+                    Vec3 lidT{std::cos(az) * side, 0.0f, std::sin(az)};
+                    Vec3 dir = (pts[1] - pts[0]).normalized();
+                    Vec3 n = lidT.cross(dir).normalized();
+                    if (n.z > 0.0f) n = n * -1.0f;
+                    addStrand(b, pts, 5, n, 0.00012f, true, col);
                 }
-                if (y < -0.088f) vTint *= lerp(1.0f, 0.76f, smoothstep(-0.088f, -0.112f, y));
-
-                Vec3 pos = headCenter + Vec3{x, y, z};
-                skin.verts.push_back({pos, {0, 1, 0}, {u * 2.0f, v * 2.0f}, {1, 0, 0, 1}, {vTint.x, vTint.y, vTint.z, 0.0f}});
-            }
-        }
-
-        int cols = slices + 1;
-        for (int i = 0; i < stacks; ++i) {
-            for (int j = 0; j < slices; ++j) {
-                uint32_t a = static_cast<uint32_t>(vStart + i * cols + j);
-                uint32_t c = static_cast<uint32_t>(vStart + i * cols + j + 1);
-                uint32_t d = static_cast<uint32_t>(vStart + (i + 1) * cols + j + 1);
-                uint32_t e = static_cast<uint32_t>(vStart + (i + 1) * cols + j);
-                skin.indices.push_back(a); skin.indices.push_back(c); skin.indices.push_back(d);
-                skin.indices.push_back(a); skin.indices.push_back(d); skin.indices.push_back(e);
-            }
-        }
-        recomputeSmoothNormals(skin, vStart, idxStart);
-
-        // Sculpted Left & Right Anatomical Ears
-        for (float sx : {-1.0f, 1.0f}) {
-            std::vector<OrganicLoftRing> ear = {
-                {headCenter + Vec3{sx * 0.078f, -0.018f, 0.008f}, 0.006f, 0.009f, 2.0f, 0, 0, 0, 0, 0.0f, {1.02f, 0.92f, 0.90f, 0}},
-                {headCenter + Vec3{sx * 0.084f, -0.004f, 0.011f}, 0.008f, 0.014f, 2.0f, 0, 0.004f, 0, 0, 0.35f, {1.03f, 0.90f, 0.88f, 0}},
-                {headCenter + Vec3{sx * 0.085f,  0.014f, 0.014f}, 0.009f, 0.016f, 2.0f, 0, 0.005f, 0, 0, 0.70f, {1.02f, 0.91f, 0.89f, 0}},
-                {headCenter + Vec3{sx * 0.078f,  0.028f, 0.010f}, 0.006f, 0.011f, 2.0f, 0, 0, 0, 0, 1.0f, {1.0f, 0.94f, 0.92f, 0}},
-            };
-            addOrganicLoft(skin, ear, 12, true, true, 0.5f);
-        }
-
-        // Photorealistic Wet Cornea Eyeballs recessed cleanly inside the 64x64 sculpted eyelids!
-        for (float sx : {-1.0f, 1.0f}) {
-            Vec3 eyeCenter = headCenter + Vec3{sx * 0.0305f, 0.0105f, -0.0758f};
-            float eyeR = 0.0118f;
-            size_t ev0 = eyes.verts.size();
-            size_t ei0 = eyes.indices.size();
-            int eStacks = 14, eSlices = 20;
-            for (int i = 0; i <= eStacks; ++i) {
-                float p = static_cast<float>(i) / eStacks * PIf;
-                float sp = std::sin(p), cp = std::cos(p);
-                for (int j = 0; j <= eSlices; ++j) {
-                    float a = static_cast<float>(j) / eSlices * (2.0f * PIf);
-                    Vec3 dir{sp * std::cos(a), sp * std::sin(a), -cp};
-                    float rUV = clamp((p / PIf) * 0.92f, 0.0f, 0.50f);
-                    Vec2 uv{0.5f + rUV * std::cos(a), 0.5f + rUV * std::sin(a)};
-                    Vec3 pos = eyeCenter + dir * eyeR;
-                    eyes.verts.push_back({pos, dir, uv, RawMeshBuilder::computeTangentForNormal(dir), {1, 1, 1, 0}});
-                }
-            }
-            int ec = eSlices + 1;
-            for (int i = 0; i < eStacks; ++i) {
-                for (int j = 0; j < eSlices; ++j) {
-                    uint32_t a = static_cast<uint32_t>(ev0 + i * ec + j);
-                    uint32_t c = static_cast<uint32_t>(ev0 + i * ec + j + 1);
-                    uint32_t d = static_cast<uint32_t>(ev0 + (i + 1) * ec + j + 1);
-                    uint32_t e = static_cast<uint32_t>(ev0 + (i + 1) * ec + j);
-                    eyes.indices.push_back(a); eyes.indices.push_back(c); eyes.indices.push_back(d);
-                    eyes.indices.push_back(a); eyes.indices.push_back(d); eyes.indices.push_back(e);
-                }
-            }
-            recomputeSmoothNormals(eyes, ev0, ei0);
-
-            // Sculpted Curved Eyebrows (HumanHair material)
-            float browThick = 0.0036f + 0.0014f * masc;
-            for (int seg = 0; seg < 5; ++seg) {
-                float t0 = static_cast<float>(seg) / 5.0f;
-                float t1 = static_cast<float>(seg + 1) / 5.0f;
-                auto bPt = [&](float t) {
-                    float bx = sx * lerp(0.0115f, 0.0505f, t);
-                    float arch = std::sin(t * PIf) * (0.0038f + 0.0018f * (1.0f - masc));
-                    float by = 0.0242f + arch - t * 0.0018f;
-                    float bz = -0.0915f + t * t * 0.0165f;
-                    return headCenter + Vec3{bx, by, bz};
-                };
-                float r0 = browThick * (1.0f - 0.42f * t0);
-                float r1 = browThick * (1.0f - 0.42f * t1);
-                brows.addCylinder(bPt(t0), bPt(t1), r0, r1, 8, true, {0.68f, 0.66f, 0.64f, 0});
-            }
-            // Ultra-fine dark upper lash line tucked right into the sculpted eyelid crease
-            for (int seg = 0; seg < 4; ++seg) {
-                float t0 = static_cast<float>(seg) / 4.0f;
-                float t1 = static_cast<float>(seg + 1) / 4.0f;
-                auto lPt = [&](float t) {
-                    float lx = sx * lerp(0.0195f, 0.0420f, t);
-                    float ly = 0.0138f + std::sin(t * PIf) * 0.0034f;
-                    float lz = -0.0865f + (t - 0.5f) * (t - 0.5f) * 0.015f;
-                    return headCenter + Vec3{lx, ly, lz};
-                };
-                brows.addCylinder(lPt(t0), lPt(t1), 0.0013f, 0.0011f, 6, true, {0.18f, 0.16f, 0.15f, 0});
             }
         }
     }
 
-    // Sculpted Hairstyles + Facial Hair (Anisotropic HumanHair material)
-    static void addSculptedHairAndBeard(RawMeshBuilder& hair, RawMeshBuilder& liner, const NpcRecipe& rec) {
-        const Vec3 hc{0.0f, 0.116f, 0.006f};
-        bool underHelmet = (rec.helmet == NpcHelmetMode::ClearBubble || rec.helmet == NpcHelmetMode::GoldEva);
-        int style = underHelmet ? 5 : rec.hairStyle;
-
-        if (style == 5) {
-            // NASA Thermal "Snoopy" Comms Cap (quilted dark fabric skullcap + side earcups + boom mic)
-            size_t v0 = liner.verts.size(), i0 = liner.indices.size();
-            int stacks = 18, slices = 28;
-            for (int i = 0; i <= stacks; ++i) {
-                float v = static_cast<float>(i) / stacks;
-                float phi = v * PIf * 0.68f;
-                float sp = std::sin(phi), cp = std::cos(phi);
-                for (int j = 0; j <= slices; ++j) {
-                    float u = static_cast<float>(j) / slices;
-                    float th = (u - 0.5f) * (2.0f * PIf);
-                    // Cut out face opening in front (-Z)
-                    float frontCut = smoothstep(0.30f, 0.85f, std::cos(th)) * smoothstep(0.18f, 0.55f, v);
-                    float r = 0.084f;
-                    float y = hc.y + cp * 0.118f + frontCut * 0.032f;
-                    float x = sp * std::sin(th) * r;
-                    float z = hc.z - sp * std::cos(th) * 0.104f + frontCut * 0.028f;
-                    liner.verts.push_back({{x, y, z}, {0, 1, 0}, {u * 2.0f, v * 2.0f}, {1, 0, 0, 1}, {1, 1, 1, 0}});
-                }
+    // ---------------------------------------------------------------- hair volumes
+    template <class F>
+    static void buildHairMesh(RawMeshBuilder& b, const F& f, const HeadSculpt& head, const Vec3& bmin, const Vec3& bmax,
+                              float cell, const HairSculpt* flow, bool beard) {
+        sdf::SdfMesh m = sdf::polygonize(f, bmin, bmax, cell);
+        if (m.empty()) return;
+        size_t i0 = b.indices.size();
+        const float uRep = beard ? 1.0f : 30.0f;
+        appendSdfMesh(b, m, [&](Vertex& v) {
+            const Vec3& p = v.pos;
+            Vec3 n = v.normal;
+            Vec3 flowDir;
+            if (!beard && flow) {
+                float u, w;
+                flow->flowUV(p, u, w);
+                v.uv = {u * uRep, w * 7.0f};
+                Vec3 d = (p - Vec3{0.0f, 0.03f, 0.01f}).normalized();
+                flowDir = d * d.dot(flow->pole) - flow->pole;
+            } else {
+                v.uv = {std::atan2(p.x, -p.z) * 9.0f, p.y * 55.0f};
+                flowDir = {0.0f, -1.0f, -0.25f};
             }
-            int cols = slices + 1;
-            for (int i = 0; i < stacks; ++i) {
-                for (int j = 0; j < slices; ++j) {
-                    uint32_t a = static_cast<uint32_t>(v0 + i * cols + j);
-                    uint32_t c = static_cast<uint32_t>(v0 + i * cols + j + 1);
-                    uint32_t d = static_cast<uint32_t>(v0 + (i + 1) * cols + j + 1);
-                    uint32_t e = static_cast<uint32_t>(v0 + (i + 1) * cols + j);
-                    liner.indices.push_back(a); liner.indices.push_back(c); liner.indices.push_back(d);
-                    liner.indices.push_back(a); liner.indices.push_back(d); liner.indices.push_back(e);
-                }
-            }
-            recomputeSmoothNormals(liner, v0, i0);
-            // Dual comm earcups & chin strap
-            for (float sx : {-1.0f, 1.0f}) {
-                liner.addCylinder(hc + Vec3{sx * 0.078f, 0.008f, 0.010f}, hc + Vec3{sx * 0.098f, 0.008f, 0.010f}, 0.028f, 0.024f, 14);
-            }
-            // Boom microphone curving near cheek
-            liner.addCylinder(hc + Vec3{-0.088f, -0.004f, -0.002f}, hc + Vec3{-0.064f, -0.038f, -0.072f}, 0.004f, 0.0035f, 8);
-            liner.addCylinder(hc + Vec3{-0.064f, -0.038f, -0.072f}, hc + Vec3{-0.026f, -0.044f, -0.098f}, 0.0035f, 0.0055f, 8);
-            return;
-        }
-
-        // Sculpted Cranial Hair Cap (height & flow shaped by style 0..4!)
-        if (style != 4) {
-            size_t v0 = hair.verts.size(), i0 = hair.indices.size();
-            int stacks = 22, slices = 34;
-            float volTop = (style == 0) ? 0.012f : ((style == 1) ? 0.020f : ((style == 2) ? 0.014f : 0.024f));
-            float volSide = (style == 0) ? 0.005f : ((style == 1) ? 0.012f : ((style == 2) ? 0.010f : 0.016f));
-            float napeReach = (style == 0) ? 0.62f : ((style == 1) ? 0.72f : ((style == 2) ? 0.70f : 0.76f));
-
-            for (int i = 0; i <= stacks; ++i) {
-                float v = static_cast<float>(i) / stacks; // 0 = crown, 1 = hairline/nape
-                for (int j = 0; j <= slices; ++j) {
-                    float u = static_cast<float>(j) / slices;
-                    float th = (u - 0.5f) * (2.0f * PIf); // 0 = front forehead
-                    float ct = std::cos(th);
-                    float st = std::sin(th);
-
-                    // Hairline rides high over forehead (phi ~ 0.34*PI) and dips low down the back nape (phi ~ napeReach*PI)
-                    float frontFactor = smoothstep(-0.20f, 0.80f, ct);
-                    float maxPhi = lerp(napeReach * PIf, (style == 3 ? 0.38f : 0.33f) * PIf, frontFactor);
-                    // Sideburn temple tabs
-                    float sideTab = std::exp(-std::pow((std::fabs(th) - 1.25f) * 3.2f, 2.0f)) * 0.14f * PIf;
-                    float phi = v * (maxPhi + sideTab);
-
-                    float sp = std::sin(phi), cp = std::cos(phi);
-                    // Natural sculpted lock ridges along hair flow
-                    float lockWave = std::sin(th * 14.0f + v * 3.5f) * 0.0024f + std::sin(th * 23.0f - v * 2.0f) * 0.0014f;
-                    float edgeTaper = 1.0f - smoothstep(0.82f, 1.0f, v) * 0.65f;
-                    float topLift = smoothstep(0.15f, 0.85f, cp) * volTop;
-                    float sideLift = sp * volSide;
-                    // Swept-back wave for Officer Slick (style 1) or Asymmetric Fringe for Spacer Crop (style 3)
-                    float styleBump = 0.0f;
-                    if (style == 1) styleBump = smoothstep(0.2f, 0.9f, ct) * smoothstep(0.25f, 0.75f, cp) * 0.011f;
-                    if (style == 3) styleBump = (0.5f + 0.5f * std::sin(th * 7.0f + 1.1f)) * smoothstep(0.15f, 0.8f, v) * 0.010f;
-
-                    float rx = 0.080f + (sideLift + lockWave + styleBump * 0.5f) * edgeTaper;
-                    float ry = 0.114f + (topLift + styleBump) * edgeTaper;
-                    float rz = 0.098f + (sideLift * 0.9f + lockWave + styleBump * 0.6f) * edgeTaper;
-
-                    Vec3 pos = hc + Vec3{rx * sp * st, ry * cp, -rz * sp * ct * (ct < 0.0f ? 1.07f : 1.0f)};
-                    hair.verts.push_back({pos, {0, 1, 0}, {u * 3.0f, v * 2.0f}, {1, 0, 0, 1}, {1, 1, 1, 0}});
-                }
-            }
-            int cols = slices + 1;
-            for (int i = 0; i < stacks; ++i) {
-                for (int j = 0; j < slices; ++j) {
-                    uint32_t a = static_cast<uint32_t>(v0 + i * cols + j);
-                    uint32_t c = static_cast<uint32_t>(v0 + i * cols + j + 1);
-                    uint32_t d = static_cast<uint32_t>(v0 + (i + 1) * cols + j + 1);
-                    uint32_t e = static_cast<uint32_t>(v0 + (i + 1) * cols + j);
-                    hair.indices.push_back(a); hair.indices.push_back(c); hair.indices.push_back(d);
-                    hair.indices.push_back(a); hair.indices.push_back(d); hair.indices.push_back(e);
-                }
-            }
-            recomputeSmoothNormals(hair, v0, i0);
-
-            // Style 2: Sculpted Tactical Tied-Back Bun at back of head (+Z)
-            if (style == 2) {
-                std::vector<OrganicLoftRing> bun = {
-                    {hc + Vec3{0, 0.025f, 0.100f}, 0.024f, 0.022f, 2.0f, 0, 0, 0.04f, 8.0f, 0.0f},
-                    {hc + Vec3{0, 0.032f, 0.125f}, 0.036f, 0.034f, 2.0f, 0, 0.012f, 0.05f, 10.0f, 0.5f},
-                    {hc + Vec3{0, 0.024f, 0.148f}, 0.022f, 0.020f, 2.0f, 0, 0.008f, 0.04f, 8.0f, 1.0f}
-                };
-                addOrganicLoft(hair, bun, 18, true, true, 2.0f);
-            }
-        }
-
-        // Sculpted 3D Facial Hair (Goatee = 2, Full Tactical Beard = 3)
-        if (rec.facialHair == 2 || rec.facialHair == 3) {
-            bool full = (rec.facialHair == 3);
-            std::vector<OrganicLoftRing> beard = {
-                {hc + Vec3{0, -0.095f, -0.056f}, full ? 0.042f : 0.024f, full ? 0.036f : 0.024f, 2.1f, 0.010f, 0, 0.05f, 10.0f, 0.0f},
-                {hc + Vec3{0, -0.072f, -0.060f}, full ? 0.056f : 0.029f, full ? 0.044f : 0.028f, 2.1f, 0.014f, 0, 0.05f, 12.0f, 0.5f},
-                {hc + Vec3{0, -0.052f, -0.056f}, full ? 0.060f : 0.026f, full ? 0.040f : 0.020f, 2.0f, 0.006f, 0, 0.04f, 10.0f, 1.0f}
-            };
-            addOrganicLoft(hair, beard, 18, true, false, 2.0f);
-            // Mustache arch over upper lip
-            for (float sx : {-1.0f, 1.0f}) {
-                hair.addCylinder(hc + Vec3{0.0f, -0.036f, -0.094f}, hc + Vec3{sx * 0.023f, -0.043f, -0.084f}, 0.0055f, 0.0042f, 8, true);
-            }
-        }
+            flowDir = flowDir - n * flowDir.dot(n);
+            if (flowDir.lengthSq() < 1e-10f) flowDir = [&]{ Vec4 t4 = RawMeshBuilder::computeTangentForNormal(n); return Vec3{t4.x, t4.y, t4.z}; }();
+            flowDir = flowDir.normalized();
+            Vec3 T = flowDir.cross(n).normalized(); // bitangent = cross(N, T) = flow direction
+            v.tangent = {T.x, T.y, T.z, 1.0f};
+            // Root darkening (depth above scalp), clump AO & per-strand value variation
+            float depth = head(p);
+            float root = lerp(0.50f, 1.0f, smoothstep(0.0f, beard ? 0.004f : 0.007f, depth));
+            float ao = sdfAO(f, p, n, 0.0016f, 60.0f);
+            float var = 0.86f + 0.28f * sdf::vnoise(p * 900.0f, 71u);
+            float c = vc(root * ao * var);
+            v.color = {c, c, c, 0.0f};
+        });
+        if (!beard) fixUvSeams(b, i0, uRep);
     }
 
-    // Build all 19 bones of a photorealistic NPC according to NpcRecipe!
-    static NpcAsset buildNpcAsset(const NpcRecipe& rawRec) {
+    // ---------------------------------------------------------------- main build
+    static NpcAsset buildNpcAsset(const NpcRecipe& rawRec, float detail = 1.0f) {
         NpcAsset asset;
         asset.recipe = rawRec;
         const NpcRecipe& rec = asset.recipe;
+        const Res R = resolution(detail);
+        const AnatomyParams ap = anatomyFor(rec);
+        const HumanBindPose bp = makeBindPose(ap.slim);
+        for (size_t i = 0; i < 19; ++i) asset.bindInv[i] = bp.inv[i];
+        auto J = [&](int bi) { return bp.joint[static_cast<size_t>(bi)]; };
+        auto toBone = [&](NpcBone bn, const Vec3& pBind) { return bp.inv[static_cast<size_t>(bn)].transformPoint(pBind); };
 
-        float slim = clamp(rec.buildSlimness, 0.0f, 1.0f);
-        float shW = lerp(1.06f, 0.88f, slim);   // Shoulder/chest breadth
-        float waistW = lerp(1.00f, 0.84f, slim);
-        float hipW = lerp(0.96f, 1.04f, slim);
-        float limbScale = lerp(1.05f, 0.90f, slim);
-        bool isEva = (rec.outfit == NpcOutfitStyle::EvaPressureSuit);
-        bool isTac = (rec.outfit == NpcOutfitStyle::TacticalArmor);
-        bool isJacket = (rec.outfit == NpcOutfitStyle::OfficerJacket);
-        bool bareHands = (rec.helmet == NpcHelmetMode::None && !isEva && !isTac);
+        const bool isEva = rec.outfit == NpcOutfitStyle::EvaPressureSuit;
+        const bool isTac = rec.outfit == NpcOutfitStyle::TacticalArmor;
+        const bool isJacket = rec.outfit == NpcOutfitStyle::OfficerJacket;
+        const bool isCoverall = rec.outfit == NpcOutfitStyle::FlightCoverall;
+        const bool showFace = rec.helmet == NpcHelmetMode::None || rec.helmet == NpcHelmetMode::ClearBubble;
+        const bool bareHands = !isEva && !isTac;
+        const Vec3 suitCol = rec.primaryColor, secCol = rec.secondaryColor, accCol = rec.accentColor;
+        const Vec3 skinLin = srgbToLin(rec.skinTone), hairLin = srgbToLin(rec.hairColor);
+        const Vec3 hc = bp.headCenter; // head-local origin in bind space
+        const Mat4 headLocalToBone = bp.inv[4] * Mat4::translate(hc);
 
-        MaterialId suitMat = isEva ? MaterialId::QuiltedNomex : MaterialId::BallisticFabric;
-        Vec3 suitCol = rec.primaryColor;
-        Vec3 secCol = rec.secondaryColor;
-        Vec3 accCol = rec.accentColor;
+        HeadSculpt head;
+        head.init(ap);
+        BodySculpt body;
+        body.init(&bp, ap);
+        body.head = &head;
+        const std::vector<BoneCapsule> caps = bodyBoneCapsules(bp);
 
-        auto emitPart = [&](NpcBone bone, RawMeshBuilder& b, MaterialId mat, const Vec3& tint,
-                            float rough = 1.0f, float metal = 1.0f, float normStr = 1.0f,
-                            const Vec3& emCol = {0, 0, 0}, float emBoost = 1.0f, float uvSc = 1.0f,
-                            int flags = 0, bool isTransparent = false) {
-            if (b.indices.empty()) return;
-            MeshPart p = b.upload(mat, tint, rough, metal, normStr, emCol, emBoost, uvSc, false, false, -1, 0, flags);
-            if (isTransparent) asset.transparentParts.push_back({bone, p});
-            else asset.opaqueParts.push_back({bone, p});
-        };
+        // ==================== 1. HEAD, FACE & NECK SKIN (GPU-skinned Head/Neck/Spine) ====================
+        int hairStyle = ((rec.hairStyle % 6) + 6) % 6;
+        HairSculpt hair;
+        hair.init(&head, std::min(hairStyle, 4), ap.masc);
+        if (showFace) {
+            sdf::SdfMesh m = sdf::polygonize(head, {-0.125f, -0.25f, -0.13f}, {0.125f, 0.138f, 0.13f}, R.head);
+            RawMeshBuilder skin;
+            const float scalpAmt = (hairStyle == 4 || hairStyle == 5) ? 0.92f : (hairStyle == 0 ? 0.85f : 0.70f);
+            appendSdfMesh(skin, m, [&](Vertex& v) {
+                float browM[1] = {0.0f};
+                float scalp = hair.inHair(v.pos) * scalpAmt;
+                Vec3 mul = head.paint(v.pos, v.normal, skinLin, hairLin, rec.facialHair, browM, scalp);
+                v.color = paintToVColor(mul);
+                v.pos = v.pos + hc;
+            });
+            std::vector<SkinWeights> w(skin.verts.size());
+            for (size_t i = 0; i < w.size(); ++i) w[i] = headNeckWeights(skin.verts[i].pos, bp);
+            emitSkinned(asset, skin, w, MaterialId::HumanSkin, rec.skinTone, 1.0f, 0.0f, 0.85f, 16.0f, 8 | 128);
 
-        // ==================== 1. PELVIS & HIPS ====================
-        {
-            RawMeshBuilder cloth, belt, buckle;
-            float bulk = isEva ? 1.18f : (isTac ? 1.08f : 1.0f);
-            std::vector<OrganicLoftRing> pelv = {
-                {{0, -0.08f, 0.005f}, 0.158f * hipW * bulk, 0.112f * bulk, 2.2f, 0.012f, 0.024f, 0.015f, 6, 0.0f},
-                {{0,  0.00f, 0.002f}, 0.172f * hipW * bulk, 0.118f * bulk, 2.2f, 0.010f, 0.026f, 0.012f, 6, 0.5f},
-                {{0,  0.09f, 0.000f}, 0.160f * waistW * bulk, 0.108f * bulk, 2.3f, 0.008f, 0.012f, 0.010f, 6, 1.0f}
-            };
-            addOrganicLoft(cloth, pelv, 22, true, true, 1.5f);
+            // Eyes (wet cornea, iris parallax UVs, lid occlusion) + brows & lashes, rigid on the Head bone
+            RawMeshBuilder eyes, brows;
+            addEyeball(eyes, head, -1.0f);
+            addEyeball(eyes, head, 1.0f);
+            transformBuilder(eyes, 0, headLocalToBone);
+            emitRigid(asset, NpcBone::Head, eyes, MaterialId::HumanEye, rec.eyeColor, 0.85f, 0.0f, 0.4f, {0, 0, 0}, 1.0f, 1.0f, 64);
+            Vec4 browCol{vc(0.85f), vc(0.85f), vc(0.85f), 0.0f};
+            addBrows(brows, head, ap.masc, ap.seed, browCol);
+            addLashes(brows, head, ap.seed, {vc(0.35f), vc(0.35f), vc(0.35f), 0.0f});
+            transformBuilder(brows, 0, headLocalToBone);
+            emitRigid(asset, NpcBone::Head, brows, MaterialId::HumanHair, rec.hairColor * 0.82f, 0.95f, 0.1f, 0.6f, {0, 0, 0}, 1.0f, 1.0f, 16);
 
-            // Structured tactical/utility belt + side pouches + anodized buckle
-            std::vector<OrganicLoftRing> beltRings = {
-                {{0, 0.045f, 0}, 0.174f * waistW * bulk, 0.120f * bulk, 2.4f, 0.010f, 0.014f, 0, 0, 0.0f},
-                {{0, 0.095f, 0}, 0.172f * waistW * bulk, 0.118f * bulk, 2.4f, 0.010f, 0.014f, 0, 0, 1.0f}
-            };
-            addOrganicLoft(belt, beltRings, 22, true, true, 2.0f);
-            buckle.addChamferedBox({0.0f, 0.070f, -0.124f * bulk}, {0.036f, 0.026f, 0.014f}, 0.005f);
+            // Scalp hair volume & facial hair
+            RawMeshBuilder hairMesh;
+            bool capOn = hairStyle == 5;
+            if (hairStyle <= 3)
+                buildHairMesh(hairMesh, hair, head, {-0.112f, -0.10f, -0.135f}, {0.112f, 0.150f, 0.162f}, R.hair, &hair, false);
+            if (rec.facialHair >= 2) {
+                BeardSculpt beard{&head, rec.facialHair};
+                buildHairMesh(hairMesh, beard, head, {-0.09f, -0.165f, -0.14f}, {0.09f, 0.002f, 0.07f}, R.hair, nullptr, true);
+            }
+            transformBuilder(hairMesh, 0, headLocalToBone);
+            emitRigid(asset, NpcBone::Head, hairMesh, MaterialId::HumanHair, rec.hairColor, 1.45f, 0.1f, 0.65f, {0, 0, 0}, 1.0f, 1.0f, 16);
+
+            // Snoopy comms cap (fabric skull cap, padded ear cups, boom mic)
+            if (capOn) {
+                auto capF = [&](const Vec3& p) {
+                    float h = head(p);
+                    float d = std::max(h - 0.0060f, -(h - 0.0004f));
+                    d = sdf::smax(d, -sdf::ellipsoid(p, {0.0f, -0.030f, -0.105f}, {0.060f, 0.078f, 0.085f}), 0.006f);
+                    d = sdf::smax(d, -0.115f - p.y + 0.10f * smoothstep(0.02f, -0.06f, p.z), 0.004f);
+                    return d;
+                };
+                RawMeshBuilder capB, cupB;
+                sdf::SdfMesh cm = sdf::polygonize(capF, {-0.115f, -0.13f, -0.13f}, {0.115f, 0.145f, 0.14f}, R.hair * 1.4f);
+                appendSdfMesh(capB, cm, [&](Vertex& v) {
+                    float ao = sdfAO(capF, v.pos, v.normal, 0.003f, 40.0f);
+                    float c = vc(ao);
+                    v.color = {c, c, c, 0.0f};
+                });
+                for (float sx : {-1.0f, 1.0f}) {
+                    Vec3 ec{sx * 0.084f, -0.012f, 0.012f};
+                    cupB.addCylinder(ec - Vec3{sx * 0.004f, 0, 0}, ec + Vec3{sx * 0.020f, 0, 0}, 0.031f, 0.028f, 20);
+                    cupB.addTorus(ec + Vec3{sx * 0.004f, 0, 0}, {1, 0, 0}, 0.029f, 0.006f, 20, 8);
+                }
+                cupB.addCylinder({0.098f, -0.020f, 0.0f}, {0.070f, -0.062f, -0.080f}, 0.0028f, 0.0024f, 8);
+                cupB.addSphere({0.040f, -0.070f, -0.100f}, 0.0065f, 8, 10);
+                transformBuilder(capB, 0, headLocalToBone);
+                transformBuilder(cupB, 0, headLocalToBone);
+                emitRigid(asset, NpcBone::Head, capB, MaterialId::BallisticFabric, Vec3{0.86f, 0.84f, 0.80f}, 0.95f, 0.1f, 0.8f, {0, 0, 0}, 1.0f, 9.0f, 4 | 128);
+                emitRigid(asset, NpcBone::Head, cupB, MaterialId::DarkComposite, {0.20f, 0.21f, 0.23f}, 0.7f, 0.3f, 0.8f);
+            }
+
+            // Subtle titanium comms earpiece for bare-headed crew
+            if (rec.helmet == NpcHelmetMode::None && rec.hasEarpiece && !capOn) {
+                RawMeshBuilder earpiece, led;
+                const Vec3 earPos{0.086f, -0.010f, 0.006f};
+                earpiece.addChamferedBox(earPos, {0.0065f, 0.016f, 0.010f}, 0.003f);
+                earpiece.addCylinder(earPos + Vec3{-0.002f, -0.012f, -0.006f}, Vec3{0.068f, -0.050f, -0.062f}, 0.0018f, 0.0015f, 6);
+                led.addSphere(earPos + Vec3{0.0066f, 0.006f, -0.004f}, 0.0022f, 6, 6, {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
+                transformBuilder(earpiece, 0, headLocalToBone);
+                transformBuilder(led, 0, headLocalToBone);
+                emitRigid(asset, NpcBone::Head, earpiece, MaterialId::TitaniumTruss, {0.65f, 0.68f, 0.72f}, 0.35f, 0.92f, 0.6f);
+                emitRigid(asset, NpcBone::Head, led, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 5.5f);
+            }
+        } else {
+            // Under-helmet thermal comms hood around the neck
+            RawMeshBuilder hood;
+            hood.addCylinder({0.0f, -0.04f, 0.004f}, {0.0f, 0.12f, 0.002f}, 0.060f * body.nw, 0.056f * body.nw, 20);
+            emitRigid(asset, NpcBone::Neck, hood, MaterialId::BallisticFabric, {0.16f, 0.17f, 0.19f}, 0.95f, 0.1f, 0.8f, {0, 0, 0}, 1.0f, 6.0f, 4);
+        }
+
+        // ==================== 2. HELMETS (rigid, Head bone; sized around the sculpted skull) ====================
+        const Vec3 hcL{0.0f, 0.088f, 0.0f};
+        if (rec.helmet == NpcHelmetMode::ClearBubble || rec.helmet == NpcHelmetMode::GoldEva) {
+            RawMeshBuilder shell, darkRim, lampGlow, visor;
+            size_t v0 = shell.verts.size(), i0 = shell.indices.size();
+            const int stacks = 22, slices = 34;
+            for (int i = 0; i <= stacks; ++i) {
+                float v = static_cast<float>(i) / stacks;
+                float phi = lerp(0.06f * PIf, 0.88f * PIf, v);
+                float sp = std::sin(phi), cp = std::cos(phi);
+                for (int j = 0; j <= slices; ++j) {
+                    float u = static_cast<float>(j) / slices;
+                    float th = lerp(0.37f * PIf, 1.63f * PIf, u);
+                    Vec3 pos = hcL + Vec3{sp * std::sin(th) * 0.170f, cp * 0.176f, -sp * std::cos(th) * 0.183f};
+                    shell.verts.push_back({pos, {0, 1, 0}, {u * 2.0f, v * 2.0f}, {1, 0, 0, 1}, {1, 1, 1, 0}});
+                }
+            }
+            int cols = slices + 1;
+            for (int i = 0; i < stacks; ++i)
+                for (int j = 0; j < slices; ++j) {
+                    uint32_t a = static_cast<uint32_t>(v0 + i * cols + j), c = a + 1;
+                    uint32_t d = static_cast<uint32_t>(v0 + (i + 1) * cols + j + 1), e = d - 1;
+                    shell.indices.insert(shell.indices.end(), {a, c, d, a, d, e});
+                }
+            // Smooth normals for the shell
+            for (size_t k = v0; k < shell.verts.size(); ++k) shell.verts[k].normal = {0, 0, 0};
+            for (size_t k = i0; k + 2 < shell.indices.size(); k += 3) {
+                Vertex& A = shell.verts[shell.indices[k]]; Vertex& B = shell.verts[shell.indices[k + 1]]; Vertex& C = shell.verts[shell.indices[k + 2]];
+                Vec3 fn = (B.pos - A.pos).cross(C.pos - A.pos);
+                A.normal += fn; B.normal += fn; C.normal += fn;
+            }
+            for (size_t k = v0; k < shell.verts.size(); ++k) {
+                Vec3 out = shell.verts[k].pos - hcL;
+                Vec3 n = shell.verts[k].normal.lengthSq() > 1e-14f ? shell.verts[k].normal.normalized() : out.normalized();
+                if (n.dot(out) < 0.0f) n = n * -1.0f;
+                shell.verts[k].normal = n;
+                shell.verts[k].tangent = RawMeshBuilder::computeTangentForNormal(n);
+            }
+            darkRim.addTorus(hcL + Vec3{0.0f, -0.118f, 0.0f}, {0, 1, 0}, 0.140f, 0.012f, 32, 10);
             for (float sx : {-1.0f, 1.0f}) {
-                belt.addChamferedBox({sx * 0.168f * hipW * bulk, 0.055f, -0.025f}, {0.028f, 0.048f, 0.042f}, 0.008f);
-                if (isTac || isEva) {
-                    belt.addChamferedBox({sx * 0.145f * hipW * bulk, 0.050f, 0.065f}, {0.032f, 0.045f, 0.034f}, 0.008f);
-                }
+                darkRim.addChamferedBox(hcL + Vec3{sx * 0.165f, 0.020f, -0.026f}, {0.016f, 0.022f, 0.040f}, 0.005f);
+                lampGlow.addSphere(hcL + Vec3{sx * 0.167f, 0.020f, -0.066f}, 0.010f, 8, 8, {0.95f, 0.96f, 1.0f, 1.0f});
             }
-            // Jacket lower coattail / hem flare
-            if (isJacket) {
-                std::vector<OrganicLoftRing> hem = {
-                    {{0, -0.04f, 0.002f}, 0.184f * hipW, 0.128f, 2.3f, 0.010f, 0.022f, 0.015f, 8, 0.0f},
-                    {{0,  0.09f, 0.000f}, 0.174f * waistW, 0.118f, 2.3f, 0.008f, 0.014f, 0.010f, 8, 1.0f}
-                };
-                addOrganicLoft(cloth, hem, 22, false, false, 1.6f);
-            }
-
-            emitPart(NpcBone::Pelvis, cloth, suitMat, isJacket ? secCol : suitCol, 0.92f, 0.25f, 1.0f, {0, 0, 0}, 1.0f, 1.4f, 4);
-            emitPart(NpcBone::Pelvis, belt, MaterialId::DarkComposite, {0.36f, 0.37f, 0.40f}, 0.72f, 0.55f, 0.9f);
-            emitPart(NpcBone::Pelvis, buckle, MaterialId::TitaniumTruss, accCol, 0.38f, 0.92f, 0.7f);
+            visor.addSphere(hcL + Vec3{0.0f, 0.0f, -0.018f}, 0.163f, 30, 40);
+            if (rec.helmet == NpcHelmetMode::ClearBubble)
+                emitRigid(asset, NpcBone::Head, visor, MaterialId::GlassCanopy, {0.95f, 0.98f, 1.0f}, 0.04f, 0.05f, 0.2f, {0, 0, 0}, 1.0f, 1.0f, 32, true);
+            else
+                emitRigid(asset, NpcBone::Head, visor, MaterialId::KaptonGold, {1.0f, 0.86f, 0.44f}, 0.10f, 1.0f, 0.16f);
+            emitRigid(asset, NpcBone::Head, shell, MaterialId::PaintedAlloy, isEva ? Vec3{0.86f, 0.86f, 0.84f} : suitCol * 1.10f, 0.42f, 0.55f, 0.72f);
+            emitRigid(asset, NpcBone::Head, darkRim, MaterialId::TitaniumTruss, {0.58f, 0.62f, 0.66f}, 0.38f, 0.88f, 0.7f);
+            emitRigid(asset, NpcBone::Head, lampGlow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 5.5f);
+        } else if (rec.helmet == NpcHelmetMode::TacticalSealed) {
+            RawMeshBuilder shell, darkMask, visorStrip;
+            const float k = 1.13f;
+            Vec3 c = hcL + Vec3{0.0f, -0.010f, 0.0f};
+            shell.addOctagonalHull(c + Vec3{0, 0.02f * k, 0.0f}, 0.145f * k, -0.138f * k, 0.125f * k, 0.118f * k, 0.095f * k, 0.092f * k, 0.32f, {1, 1, 1, 0}, 2.0f);
+            darkMask.addChamferedBox(c + Vec3{0, -0.045f * k, -0.095f * k}, Vec3{0.078f, 0.058f, 0.056f} * k, 0.016f, Quat::fromEuler(0.16f, 0, 0));
+            for (float sx : {-1.0f, 1.0f})
+                darkMask.addCylinder(c + Vec3{sx * 0.056f, -0.056f, -0.125f} * k, c + Vec3{sx * 0.072f, -0.068f, -0.155f} * k, 0.022f * k, 0.020f * k, 12);
+            darkMask.addCylinder(c + Vec3{0.118f, 0.02f, 0.02f} * k, c + Vec3{0.125f, 0.24f, 0.02f} * k, 0.005f, 0.003f, 6);
+            visorStrip.addChamferedBox(c + Vec3{0, 0.022f, -0.128f} * k, Vec3{0.088f, 0.022f, 0.022f} * k, 0.008f, Quat::identity(), {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
+            emitRigid(asset, NpcBone::Head, shell, MaterialId::PaintedAlloy, secCol * 1.15f, 0.48f, 0.72f, 0.85f);
+            emitRigid(asset, NpcBone::Head, darkMask, MaterialId::DarkComposite, {0.26f, 0.28f, 0.32f}, 0.62f, 0.68f, 0.9f);
+            emitRigid(asset, NpcBone::Head, visorStrip, MaterialId::DarkComposite, {0.05f, 0.05f, 0.05f}, 0.08f, 0.2f, 0.1f, {1, 1, 1}, 4.8f);
         }
 
-        // ==================== 2. SPINE LOWER & UPPER (TORSO, JACKET/ARMOR/HUT & DCM) ====================
+        // ==================== 3. GARMENTS (draped SDF cloth, GPU-skinned) ====================
+        const Vec3 cMin{-0.47f, 0.10f, -0.23f}, cMax{0.47f, 1.60f, 0.25f};
+        const MaterialId fabric = MaterialId::BallisticFabric;
+        GarmentSculpt outerG;
+        if (isJacket) {
+            GarmentSculpt jacket, pants, neck;
+            jacket.init(&body, GarmentKind::Jacket, ap.seed + 3u);
+            pants.init(&body, GarmentKind::Pants, ap.seed + 5u);
+            neck.init(&body, GarmentKind::Turtleneck, ap.seed + 7u);
+            buildGarment(asset, jacket, cMin, cMax, R.cloth, caps, fabric, suitCol, 0.95f, 0.85f, 5.0f, 4);
+            buildGarment(asset, pants, {-0.30f, 0.10f, -0.17f}, {0.30f, 1.08f, 0.19f}, R.cloth, caps, fabric, secCol, 0.95f, 0.85f, 5.0f, 4);
+            buildGarment(asset, neck, {-0.11f, 1.37f, -0.10f}, {0.11f, 1.56f, 0.12f}, R.cloth * 0.55f, caps, fabric, secCol * 0.45f, 0.98f, 0.9f, 7.0f, 4);
+            outerG = jacket;
+        } else if (isCoverall) {
+            GarmentSculpt cov, neck;
+            cov.init(&body, GarmentKind::Coverall, ap.seed + 3u);
+            neck.init(&body, GarmentKind::Turtleneck, ap.seed + 7u);
+            buildGarment(asset, cov, cMin, cMax, R.cloth, caps, fabric, suitCol, 0.95f, 0.85f, 5.0f, 4);
+            buildGarment(asset, neck, {-0.11f, 1.37f, -0.10f}, {0.11f, 1.56f, 0.12f}, R.cloth * 0.55f, caps, fabric, secCol * 0.45f, 0.98f, 0.9f, 7.0f, 4);
+            outerG = cov;
+        } else if (isTac) {
+            GarmentSculpt under;
+            under.init(&body, GarmentKind::Undersuit, ap.seed + 3u);
+            buildGarment(asset, under, cMin, cMax, R.cloth, caps, fabric, suitCol * 0.85f, 0.95f, 0.9f, 5.5f, 4);
+            outerG = under;
+        } else {
+            GarmentSculpt eva;
+            eva.init(&body, GarmentKind::EvaSuit, ap.seed + 3u);
+            buildGarment(asset, eva, {-0.50f, 0.10f, -0.26f}, {0.50f, 1.58f, 0.28f}, R.cloth, caps, MaterialId::QuiltedNomex,
+                         Vec3{0.90f, 0.90f, 0.88f} * 0.6f + suitCol * 0.4f, 0.95f, 0.8f, 3.0f, 4);
+            outerG = eva;
+        }
+        auto outer = [&](const Vec3& p) { return outerG(p); };
+        auto onSurface = [&](const Vec3& from, const Vec3& dir) { return sdf::marchToSurface(outer, from, dir, 1.0f); };
+
+        // ==================== 4. CONFORMAL ARMOUR, HUT, BELTS & TRIMS (rigid SDF shells) ====================
+        const float shX = std::fabs(J(5).x);
+        const Vec3 metalGrey{0.34f, 0.36f, 0.40f};
+        // Utility belt hugging the outer garment
         {
-            RawMeshBuilder torsoCloth, innerShirt, armor, trim, glow;
-            float bulk = isEva ? 1.18f : (isTac ? 1.08f : 1.02f);
-
-            // Lower Spine (abdominal waist taper)
-            std::vector<OrganicLoftRing> absRings = {
-                {{0, 0.00f, 0.000f}, 0.156f * waistW * bulk, 0.106f * bulk, 2.3f, 0.008f, 0.012f, 0.012f, 7, 0.0f},
-                {{0, 0.11f, -0.004f}, 0.164f * waistW * bulk, 0.112f * bulk, 2.3f, 0.014f, 0.012f, 0.015f, 7, 0.6f},
-                {{0, 0.20f, -0.005f}, 0.184f * shW * bulk, 0.124f * bulk, 2.4f, 0.022f, 0.016f, 0.014f, 7, 1.0f}
+            float by = isEva ? 1.000f : 1.018f;
+            auto belt = [&](const Vec3& p) {
+                float g = outerG(p);
+                float d = std::max(g - 0.0068f, -(g + 0.0025f));
+                return sdf::smax(d, std::fabs(p.y - by) - 0.021f, 0.003f);
             };
-            addOrganicLoft(torsoCloth, absRings, 24, true, true, 1.8f);
-            emitPart(NpcBone::SpineLower, torsoCloth, suitMat, suitCol, 0.92f, 0.25f, 1.05f, {0, 0, 0}, 1.0f, 1.5f, 4);
+            buildRigidSdf(asset, NpcBone::Pelvis, bp, belt, {-0.27f, by - 0.03f, -0.20f}, {0.27f, by + 0.03f, 0.22f}, R.plate,
+                          MaterialId::DarkComposite, Vec3{0.30f, 0.30f, 0.32f}, 0.72f, 0.45f, 0.9f, 8.0f, 0);
+            RawMeshBuilder buckle, pouches;
+            Vec3 front = onSurface({0.0f, by, -0.5f}, {0, 0, 1});
+            buckle.addChamferedBox(toBone(NpcBone::Pelvis, front + Vec3{0.0f, 0.0f, -0.010f}), {0.030f, 0.022f, 0.006f}, 0.004f);
+            for (float sx : {-1.0f, 1.0f}) {
+                Vec3 sideP = onSurface({sx * 0.5f, by - 0.008f, 0.01f}, {-sx, 0, 0});
+                pouches.addChamferedBox(toBone(NpcBone::Pelvis, sideP + Vec3{sx * 0.020f, -0.012f, 0.0f}), {0.020f, 0.042f, 0.036f}, 0.008f);
+                if (isTac || isEva) {
+                    Vec3 backP = onSurface({sx * 0.11f, by - 0.01f, 0.5f}, {0, 0, -1});
+                    pouches.addChamferedBox(toBone(NpcBone::Pelvis, backP + Vec3{0.0f, -0.010f, 0.022f}), {0.030f, 0.040f, 0.022f}, 0.008f);
+                }
+            }
+            emitRigid(asset, NpcBone::Pelvis, buckle, MaterialId::TitaniumTruss, accCol, 0.38f, 0.92f, 0.7f);
+            emitRigid(asset, NpcBone::Pelvis, pouches, MaterialId::DarkComposite, isTac ? secCol * 0.9f : Vec3{0.28f, 0.29f, 0.31f}, 0.80f, 0.3f, 0.9f);
+        }
 
-            // Upper Spine (ribcage, pectorals, trapezius, collar, armor plates, or EVA HUT + DCM!)
-            torsoCloth.clear();
-            std::vector<OrganicLoftRing> chestRings = {
-                {{0, 0.00f, -0.004f}, 0.182f * shW * bulk, 0.124f * bulk, 2.4f, 0.020f, 0.016f, 0.014f, 8, 0.0f},
-                {{0, 0.11f, -0.006f}, 0.208f * shW * bulk, 0.134f * bulk, 2.5f, 0.030f * lerp(1.0f, 1.15f, slim), 0.022f, 0.014f, 8, 0.5f},
-                {{0, 0.22f, -0.002f}, 0.218f * shW * bulk, 0.122f * bulk, 2.6f, 0.018f, 0.024f, 0.010f, 8, 0.85f},
-                {{0, 0.28f,  0.006f}, 0.132f * shW * bulk, 0.092f * bulk, 2.1f, 0.005f, 0.012f, 0.008f, 6, 1.0f}
+        if (isTac) {
+            auto torsoShell = [&](float off, float th) { return [&body, off, th](const Vec3& p) { return std::fabs(body.torsoClothed(p) - off) - th; }; };
+            auto chest = [&, ts = torsoShell(0.020f, 0.0055f)](const Vec3& p) {
+                float region = sdf::smax(sdf::smax(p.z + 0.020f, std::fabs(p.x) - 0.140f, 0.012f), std::fabs(p.y - 1.330f) - 0.135f, 0.012f);
+                return sdf::smax(ts(p), region, 0.004f);
             };
-            addOrganicLoft(torsoCloth, chestRings, 26, true, true, 2.0f);
-
-            // Tailored High-Collar Spacer Jacket / Flight Coverall (no chunky floating blocks!)
-            if (isJacket || rec.outfit == NpcOutfitStyle::FlightCoverall) {
-                // Dark ribbed thermal turtleneck collar rising smoothly around neck base
-                std::vector<OrganicLoftRing> collar = {
-                    {{0, 0.245f, 0.006f}, 0.118f * shW, 0.095f, 2.2f, 0.008f, 0.010f, 0, 0, 0.0f},
-                    {{0, 0.295f, 0.008f}, 0.086f, 0.082f, 2.1f, 0.002f, 0.008f, 0, 0, 0.6f},
-                    {{0, 0.332f, 0.010f}, 0.076f, 0.074f, 2.0f, -0.004f, 0.008f, 0, 0, 1.0f}
+            auto back = [&, ts = torsoShell(0.020f, 0.0055f)](const Vec3& p) {
+                float region = sdf::smax(sdf::smax(0.030f - p.z, std::fabs(p.x) - 0.135f, 0.012f), std::fabs(p.y - 1.320f) - 0.130f, 0.012f);
+                return sdf::smax(ts(p), region, 0.004f);
+            };
+            auto abdo = [&, ts = torsoShell(0.016f, 0.0050f)](const Vec3& p) {
+                float region = sdf::smax(sdf::smax(p.z + 0.030f, std::fabs(p.x) - 0.110f, 0.010f), std::fabs(p.y - 1.110f) - 0.055f, 0.010f);
+                return sdf::smax(ts(p), region, 0.004f);
+            };
+            Vec3 plateCol = secCol * 1.10f;
+            buildRigidSdf(asset, NpcBone::SpineUpper, bp, chest, {-0.17f, 1.17f, -0.17f}, {0.17f, 1.49f, 0.0f}, R.plate, MaterialId::PaintedAlloy, plateCol, 0.55f, 0.65f, 0.85f, 4.0f, 0);
+            buildRigidSdf(asset, NpcBone::SpineUpper, bp, back, {-0.17f, 1.17f, 0.0f}, {0.17f, 1.48f, 0.17f}, R.plate, MaterialId::PaintedAlloy, plateCol, 0.55f, 0.65f, 0.85f, 4.0f, 0);
+            buildRigidSdf(asset, NpcBone::SpineLower, bp, abdo, {-0.14f, 1.04f, -0.16f}, {0.14f, 1.18f, 0.0f}, R.plate, MaterialId::PaintedAlloy, plateCol, 0.55f, 0.65f, 0.85f, 4.0f, 0);
+            for (int side = 0; side < 2; ++side) {
+                float sx = side == 0 ? -1.0f : 1.0f;
+                int bU = side == 0 ? 6 : 10;
+                Vec3 S = J(bU), E = J(bU + 1), ad = bp.armDir[side];
+                Vec3 outw = Vec3{sx, 0.55f, 0.0f}.normalized();
+                auto paul = [&, S, outw, side](const Vec3& p) {
+                    float sh = std::fabs(body.arm(p, side) - 0.024f) - 0.005f;
+                    float region = sdf::smax(sdf::sphere(p, S + Vec3{sx * 0.012f, 0.010f, 0.0f}, 0.088f), -((p - S).dot(outw) + 0.004f), 0.01f);
+                    return sdf::smax(sh, region, 0.004f);
                 };
-                addOrganicLoft(innerShirt, collar, 22, false, true, 1.6f);
-                // Structured stand-up outer jacket collar framing the dark inner turtleneck
-                std::vector<OrganicLoftRing> outerCollar = {
-                    {{0, 0.258f, 0.008f}, 0.128f * shW, 0.104f, 2.2f, 0.006f, 0.012f, 0, 0, 0.0f},
-                    {{0, 0.312f, 0.014f}, 0.102f, 0.094f, 2.1f, -0.010f, 0.014f, 0, 0, 1.0f}
+                buildRigidSdf(asset, side == 0 ? NpcBone::LUpperArm : NpcBone::RUpperArm, bp, paul, S - Vec3{0.11f, 0.11f, 0.11f}, S + Vec3{0.11f, 0.11f, 0.11f}, R.plate,
+                              MaterialId::PaintedAlloy, accCol * 0.85f, 0.50f, 0.65f, 0.85f, 4.0f, 0);
+                auto bracer = [&, E, ad, side](const Vec3& p) {
+                    float sh = std::fabs(body.arm(p, side) - 0.016f) - 0.0045f;
+                    float t = (p - E).dot(ad);
+                    return sdf::smax(sh, std::fabs(t - 0.135f) - 0.065f, 0.006f);
                 };
-                addOrganicLoft(torsoCloth, outerCollar, 22, false, true, 1.4f);
-                // Sleek contoured shoulder epaulettes, metallic center zipper & rank bar
-                for (float sx : {-1.0f, 1.0f}) {
-                    trim.addChamferedBox({sx * 0.148f * shW, 0.260f, 0.002f}, {0.052f, 0.011f, 0.024f}, 0.004f, Quat::fromEuler(0, 0, -sx * 0.24f));
-                }
-                trim.addChamferedBox({0.0f, 0.115f, -0.144f * bulk}, {0.008f, 0.145f, 0.006f}, 0.002f);
-                armor.addChamferedBox({0.088f * shW, 0.175f, -0.146f}, {0.032f, 0.010f, 0.006f}, 0.002f);
-                if (rec.outfit == NpcOutfitStyle::FlightCoverall) {
-                    for (float sx : {-1.0f, 1.0f}) {
-                        trim.addChamferedBox({sx * 0.096f * shW, 0.12f, -0.146f}, {0.019f, 0.148f, 0.008f}, 0.003f);
-                        trim.addChamferedBox({sx * 0.096f * shW, 0.12f,  0.132f}, {0.019f, 0.148f, 0.008f}, 0.003f);
-                    }
-                    trim.addChamferedBox({0.0f, 0.11f, -0.150f}, {0.110f * shW, 0.016f, 0.008f}, 0.003f);
+                Vec3 bc = E + ad * 0.135f;
+                buildRigidSdf(asset, side == 0 ? NpcBone::LForearm : NpcBone::RForearm, bp, bracer, bc - Vec3{0.09f, 0.09f, 0.09f}, bc + Vec3{0.09f, 0.09f, 0.09f}, R.plate,
+                              MaterialId::DarkComposite, metalGrey, 0.6f, 0.6f, 0.9f, 4.0f, 0);
+                int bT = side == 0 ? 13 : 16;
+                Vec3 K = J(bT + 1);
+                auto thighP = [&, side, K](const Vec3& p) {
+                    float sh = std::fabs(body.leg(p, side) - 0.020f) - 0.005f;
+                    float region = sdf::smax(std::fabs(p.y - 0.700f) - 0.095f, p.z - K.z + 0.010f, 0.012f);
+                    return sdf::smax(sh, region, 0.004f);
+                };
+                auto knee = [&, side, K](const Vec3& p) {
+                    float sh = std::fabs(body.leg(p, side) - 0.018f) - 0.0065f;
+                    float region = sdf::smax(sdf::sphere(p, K + Vec3{0.0f, 0.0f, -0.035f}, 0.056f), p.z - K.z + 0.005f, 0.01f);
+                    return sdf::smax(sh, region, 0.004f);
+                };
+                auto greave = [&, side, K](const Vec3& p) {
+                    float sh = std::fabs(body.leg(p, side) - 0.016f) - 0.0045f;
+                    float region = sdf::smax(std::fabs(p.y - 0.300f) - 0.105f, p.z - K.z + 0.012f, 0.012f);
+                    return sdf::smax(sh, region, 0.004f);
+                };
+                Vec3 Hh = J(bT);
+                buildRigidSdf(asset, side == 0 ? NpcBone::LThigh : NpcBone::RThigh, bp, thighP, Vec3{Hh.x - 0.12f, 0.58f, -0.15f}, Vec3{Hh.x + 0.12f, 0.82f, 0.12f}, R.plate,
+                              MaterialId::PaintedAlloy, plateCol, 0.55f, 0.65f, 0.85f, 4.0f, 0);
+                buildRigidSdf(asset, side == 0 ? NpcBone::LShin : NpcBone::RShin, bp, knee, K - Vec3{0.10f, 0.09f, 0.13f}, K + Vec3{0.10f, 0.09f, 0.06f}, R.plate,
+                              MaterialId::DarkComposite, Vec3{0.30f, 0.32f, 0.36f}, 0.65f, 0.5f, 0.9f, 4.0f, 0);
+                buildRigidSdf(asset, side == 0 ? NpcBone::LShin : NpcBone::RShin, bp, greave, Vec3{K.x - 0.10f, 0.17f, -0.14f}, Vec3{K.x + 0.10f, 0.43f, 0.10f}, R.plate,
+                              MaterialId::PaintedAlloy, plateCol, 0.55f, 0.65f, 0.85f, 4.0f, 0);
+            }
+            RawMeshBuilder glow;
+            Vec3 cf = onSurface({0.0f, 1.42f, -0.5f}, {0, 0, 1});
+            glow.addBox(toBone(NpcBone::SpineUpper, cf + Vec3{0.0f, 0.0f, -0.030f}), {0.040f, 0.007f, 0.004f}, Quat::identity(), {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
+            emitRigid(asset, NpcBone::SpineUpper, glow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
+        }
+
+        if (isEva) {
+            // Hard Upper Torso (HUT) fibreglass shell conformal to the suit
+            GarmentSculpt evaRef;
+            evaRef.init(&body, GarmentKind::EvaSuit, 1u);
+            const float off = evaRef.tT + 0.006f;
+            auto hut = [&, off, shX](const Vec3& p) {
+                float sh = std::fabs(body.torsoClothed(p) - off) - 0.0075f;
+                float region = sdf::smax(std::fabs(p.y - 1.315f) - 0.180f, std::fabs(p.x) - (shX - 0.030f), 0.02f);
+                return sdf::smax(sh, region, 0.006f);
+            };
+            buildRigidSdf(asset, NpcBone::SpineUpper, bp, hut, {-0.24f, 1.11f, -0.20f}, {0.24f, 1.52f, 0.20f}, R.plate * 1.2f,
+                          MaterialId::PaintedAlloy, Vec3{0.84f, 0.85f, 0.86f}, 0.50f, 0.55f, 0.8f, 3.0f, 0);
+            RawMeshBuilder rings, dcm, dcmTrim, glow;
+            rings.addTorus(toBone(NpcBone::SpineUpper, {0.0f, 1.505f, 0.015f}), {0, 1, 0}, 0.128f, 0.013f, 36, 10);
+            emitRigid(asset, NpcBone::SpineUpper, rings, MaterialId::TitaniumTruss, {0.62f, 0.65f, 0.70f}, 0.35f, 0.92f, 0.7f);
+            for (int side = 0; side < 2; ++side) {
+                int bU = side == 0 ? 6 : 10;
+                RawMeshBuilder bear, wrist;
+                Vec3 ad = bp.armDir[side];
+                Vec3 S = J(bU), W = J(bU + 2);
+                NpcBone bnU = side == 0 ? NpcBone::LUpperArm : NpcBone::RUpperArm, bnF = side == 0 ? NpcBone::LForearm : NpcBone::RForearm;
+                Vec3 axU = bp.inv[static_cast<size_t>(bnU)].transformDir(ad), axF = bp.inv[static_cast<size_t>(bnF)].transformDir(ad);
+                bear.addTorus(toBone(bnU, S + ad * 0.075f), axU, 0.074f, 0.009f, 28, 8);
+                wrist.addTorus(toBone(bnF, W - ad * 0.030f), axF, 0.050f, 0.0085f, 24, 8);
+                emitRigid(asset, bnU, bear, MaterialId::TitaniumTruss, {0.62f, 0.65f, 0.70f}, 0.35f, 0.92f, 0.7f);
+                emitRigid(asset, bnF, wrist, MaterialId::TitaniumTruss, {0.62f, 0.65f, 0.70f}, 0.35f, 0.92f, 0.7f);
+            }
+            // Chest Display & Control Module
+            Vec3 cf = sdf::marchToSurface(hut, {0.0f, 1.30f, -0.5f}, {0, 0, 1}, 1.0f);
+            Vec3 c = toBone(NpcBone::SpineUpper, cf + Vec3{0.0f, 0.0f, -0.034f});
+            dcm.addChamferedBox(c, {0.098f, 0.075f, 0.034f}, 0.012f);
+            dcmTrim.addChamferedBox(c + Vec3{0.0f, 0.020f, -0.036f}, {0.074f, 0.028f, 0.008f}, 0.003f);
+            for (float sx : {-1.0f, 1.0f}) dcmTrim.addCylinder(c + Vec3{sx * 0.060f, -0.036f, -0.030f}, c + Vec3{sx * 0.060f, -0.036f, -0.056f}, 0.014f, 0.012f, 14);
+            for (int sw = -1; sw <= 1; ++sw) dcmTrim.addChamferedBox(c + Vec3{sw * 0.021f, -0.030f, -0.040f}, {0.005f, 0.011f, 0.008f}, 0.001f);
+            glow.addBox(c + Vec3{0.0f, 0.024f, -0.045f}, {0.056f, 0.013f, 0.003f}, Quat::identity(), {1.0f, 0.68f, 0.16f, 1.0f});
+            glow.addBox(c + Vec3{-0.056f, -0.004f, -0.040f}, {0.007f, 0.007f, 0.003f}, Quat::identity(), {0.26f, 0.94f, 0.56f, 1.0f});
+            emitRigid(asset, NpcBone::SpineUpper, dcm, MaterialId::PaintedAlloy, Vec3{0.82f, 0.83f, 0.85f}, 0.52f, 0.68f, 0.85f);
+            emitRigid(asset, NpcBone::SpineUpper, dcmTrim, MaterialId::DarkComposite, metalGrey, 0.52f, 0.78f, 0.85f);
+            emitRigid(asset, NpcBone::SpineUpper, glow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
+        }
+
+        if (isJacket || isCoverall) {
+            RawMeshBuilder trim, rank;
+            Vec3 zp = onSurface({0.018f, 1.43f, -0.5f}, {0, 0, 1});
+            trim.addChamferedBox(toBone(NpcBone::SpineUpper, zp + Vec3{0.0f, 0.0f, -0.004f}), {0.0045f, 0.011f, 0.0025f}, 0.0012f);
+            Vec3 rp = onSurface({0.085f, 1.37f, -0.5f}, {0, 0, 1});
+            rank.addChamferedBox(toBone(NpcBone::SpineUpper, rp + Vec3{0.0f, 0.0f, -0.003f}), {0.026f, 0.0075f, 0.003f}, 0.0015f);
+            for (float sx : {-1.0f, 1.0f}) {
+                if (isCoverall) {
+                    Vec3 pk = onSurface({sx * 0.075f, 1.33f, -0.5f}, {0, 0, 1});
+                    trim.addChamferedBox(toBone(NpcBone::SpineUpper, pk + Vec3{0.0f, 0.0f, -0.004f}), {0.030f, 0.036f, 0.004f}, 0.003f);
                 }
             }
+            emitRigid(asset, NpcBone::SpineUpper, trim, MaterialId::DarkComposite, isCoverall ? suitCol * 0.8f : metalGrey, 0.6f, isCoverall ? 0.2f : 0.8f, 0.85f);
+            emitRigid(asset, NpcBone::SpineUpper, rank, MaterialId::PaintedAlloy, accCol, 0.45f, 0.6f, 0.6f);
+        }
 
-            // Tactical Ceramic Armor Breastplate + Sternum MOLLE + Shoulder Harness
-            if (isTac) {
-                armor.addChamferedBox({0.0f, 0.145f, -0.142f * bulk}, {0.155f * shW, 0.128f, 0.032f}, 0.014f, Quat::fromEuler(-0.08f, 0, 0));
-                armor.addChamferedBox({0.0f, 0.025f, -0.134f * bulk}, {0.122f * shW, 0.056f, 0.026f}, 0.010f);
-                armor.addChamferedBox({0.0f, 0.140f,  0.138f * bulk}, {0.148f * shW, 0.125f, 0.028f}, 0.014f);
-                for (float sx : {-1.0f, 1.0f}) {
-                    armor.addChamferedBox({sx * 0.112f * shW, 0.258f, 0.0f}, {0.044f, 0.024f, 0.115f}, 0.008f);
-                    trim.addChamferedBox({sx * 0.072f * shW, 0.055f, -0.165f * bulk}, {0.030f, 0.042f, 0.020f}, 0.005f);
-                }
-                glow.addBox({0.0f, 0.215f, -0.172f * bulk}, {0.042f, 0.008f, 0.005f}, Quat::identity(), {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
-            }
-
-            // EVA Hard Upper Torso (HUT) + Detailed NASA Chest DCM + Machined Titanium Neck Ring
-            if (isEva || rec.helmet == NpcHelmetMode::ClearBubble || rec.helmet == NpcHelmetMode::GoldEva) {
-                // Sleek machined titanium helmet locking collar (not chunky rubber rings!)
-                trim.addTorus({0.0f, 0.284f, 0.006f}, {0, 1, 0}, 0.124f, 0.012f, 28, 10);
-                if (isEva) {
-                    // Multi-layer NASA-punk Chest DCM (recessed bezel, anodized valves, switches & OLED telemetry)
-                    armor.addChamferedBox({0.0f, 0.155f, -0.164f}, {0.104f, 0.082f, 0.038f}, 0.012f);
-                    trim.addChamferedBox({0.0f, 0.175f, -0.198f}, {0.078f, 0.030f, 0.010f}, 0.003f);
-                    trim.addCylinder({-0.064f, 0.118f, -0.196f}, {-0.064f, 0.118f, -0.222f}, 0.015f, 0.013f, 12);
-                    trim.addCylinder({ 0.064f, 0.118f, -0.196f}, { 0.064f, 0.118f, -0.222f}, 0.015f, 0.013f, 12);
-                    for (int sw = -1; sw <= 1; ++sw) {
-                        trim.addChamferedBox({sw * 0.022f, 0.125f, -0.204f}, {0.005f, 0.012f, 0.009f}, 0.001f);
-                    }
-                    glow.addBox({0.0f, 0.180f, -0.209f}, {0.060f, 0.014f, 0.003f}, Quat::identity(), {1.0f, 0.68f, 0.16f, 1.0f});
-                    glow.addBox({-0.060f, 0.152f, -0.204f}, {0.008f, 0.008f, 0.003f}, Quat::identity(), {0.26f, 0.94f, 0.56f, 1.0f});
-                }
-            }
-
-            // Backpacks attached cleanly to SpineUpper!
+        // ==================== 5. BACKPACKS (fitted to the sculpted back surface) ====================
+        if (rec.backpack != NpcBackpackMode::None) {
+            RawMeshBuilder armor, trim, glow, webbing;
+            Vec3 backB = onSurface({0.0f, J(2).y + 0.135f, 0.6f}, {0, 0, -1});
+            float dz = toBone(NpcBone::SpineUpper, backB).z - 0.130f + (isEva ? 0.012f : 0.0f);
+            Vec3 o{0.0f, 0.0f, dz};
             if (rec.backpack == NpcBackpackMode::PlssEva) {
-                armor.addChamferedBox({0.0f, 0.135f, 0.225f}, {0.175f, 0.245f, 0.095f}, 0.028f);
+                armor.addChamferedBox(o + Vec3{0.0f, 0.135f, 0.225f}, {0.175f, 0.245f, 0.095f}, 0.028f);
                 for (float sx : {-1.0f, 1.0f}) {
-                    trim.addCylinder({sx * 0.135f, -0.04f, 0.265f}, {sx * 0.135f, 0.28f, 0.265f}, 0.042f, 0.042f, 14);
-                    trim.addCylinder({sx * 0.115f, 0.34f, 0.21f}, {sx * 0.125f, 0.31f, 0.06f}, 0.015f, 0.015f, 10);
-                    trim.addCylinder({sx * 0.125f, 0.31f, 0.06f}, {sx * 0.095f, 0.22f, -0.13f}, 0.015f, 0.014f, 10);
+                    trim.addCylinder(o + Vec3{sx * 0.135f, -0.04f, 0.265f}, o + Vec3{sx * 0.135f, 0.28f, 0.265f}, 0.042f, 0.042f, 16);
+                    trim.addCylinder(o + Vec3{sx * 0.115f, 0.34f, 0.21f}, o + Vec3{sx * 0.125f, 0.31f, 0.06f}, 0.015f, 0.015f, 10);
                 }
-                trim.addCylinder({0.145f, 0.36f, 0.25f}, {0.150f, 0.68f, 0.25f}, 0.008f, 0.004f, 8);
-                glow.addBox({0.0f, 0.31f, 0.322f}, {0.065f, 0.012f, 0.005f}, Quat::identity(), {0.32f, 0.88f, 1.0f, 1.0f});
+                trim.addCylinder(o + Vec3{0.145f, 0.36f, 0.25f}, o + Vec3{0.150f, 0.68f, 0.25f}, 0.008f, 0.004f, 8);
+                glow.addBox(o + Vec3{0.0f, 0.31f, 0.322f}, {0.065f, 0.012f, 0.005f}, Quat::identity(), {0.32f, 0.88f, 1.0f, 1.0f});
             } else if (rec.backpack == NpcBackpackMode::ToolRig) {
-                armor.addChamferedBox({0.0f, 0.125f, 0.195f}, {0.142f, 0.175f, 0.068f}, 0.018f);
-                trim.addChamferedBox({0.0f, 0.255f, 0.245f}, {0.118f, 0.032f, 0.024f}, 0.006f);
-                glow.addBox({-0.08f, 0.255f, 0.270f}, {0.016f, 0.009f, 0.004f}, Quat::identity(), {1.0f, 0.66f, 0.14f, 1.0f});
-            } else if (rec.backpack == NpcBackpackMode::TacPack) {
-                armor.addChamferedBox({0.0f, 0.125f, 0.205f}, {0.145f, 0.195f, 0.078f}, 0.022f);
-                for (float sx : {-1.0f, 1.0f}) {
-                    trim.addCylinder({sx * 0.135f, 0.29f, 0.22f}, {sx * 0.155f, 0.32f, 0.24f}, 0.022f, 0.014f, 10);
-                }
-            }
-
-            float clothUv = isEva ? 0.78f : 1.65f;
-            emitPart(NpcBone::SpineUpper, torsoCloth, suitMat, suitCol, 0.92f, 0.22f, 0.95f, {0, 0, 0}, 1.0f, clothUv, 4);
-            emitPart(NpcBone::SpineUpper, innerShirt, MaterialId::BallisticFabric, secCol * 0.52f, 0.96f, 0.12f, 0.9f, {0, 0, 0}, 1.0f, 2.0f, 4);
-            emitPart(NpcBone::SpineUpper, armor, MaterialId::PaintedAlloy, isEva ? Vec3{0.82f, 0.83f, 0.85f} : (isTac ? secCol * 1.10f : accCol), 0.52f, 0.68f, 0.85f);
-            emitPart(NpcBone::SpineUpper, trim, MaterialId::DarkComposite, {0.34f, 0.36f, 0.40f}, 0.52f, 0.78f, 0.85f);
-            emitPart(NpcBone::SpineUpper, glow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
-        }
-
-        // ==================== 3. NECK (SEAMLESS TRAPEZIUS-TO-SKULL ANATOMY — ZERO GAP!) ====================
-        {
-            RawMeshBuilder neckMesh;
-            bool skinNeck = (rec.helmet == NpcHelmetMode::None || rec.helmet == NpcHelmetMode::ClearBubble);
-            float nr = lerp(0.056f, 0.048f, slim);
-            std::vector<OrganicLoftRing> neckRings = {
-                {{0, -0.055f, 0.010f}, nr * 1.38f, nr * 1.24f, 2.1f, 0.006f, 0.010f, 0, 0, 0.0f},
-                {{0,  0.005f, 0.008f}, nr * 1.08f, nr * 1.06f, 2.0f, 0.005f, 0.006f, 0, 0, 0.30f},
-                {{0,  0.058f, 0.006f}, nr * 0.97f, nr * 1.00f, 2.0f, 0.004f, 0.004f, 0, 0, 0.60f},
-                {{0,  0.115f, 0.008f}, nr * 1.04f, nr * 1.08f, 2.0f, 0.002f, 0.006f, 0, 0, 0.85f},
-                {{0,  0.160f, 0.012f}, nr * 0.94f, nr * 0.98f, 2.0f, 0.000f, 0.006f, 0, 0, 1.0f}
-            };
-            addOrganicLoft(neckMesh, neckRings, 22, true, true, 1.0f);
-            if (skinNeck) {
-                emitPart(NpcBone::Neck, neckMesh, MaterialId::HumanSkin, rec.skinTone, 0.98f, 0.0f, 0.72f, {0, 0, 0}, 1.0f, 1.0f, 8);
+                armor.addChamferedBox(o + Vec3{0.0f, 0.125f, 0.195f}, {0.135f, 0.170f, 0.066f}, 0.018f);
+                trim.addChamferedBox(o + Vec3{0.0f, 0.255f, 0.245f}, {0.112f, 0.030f, 0.024f}, 0.006f);
+                glow.addBox(o + Vec3{-0.08f, 0.255f, 0.270f}, {0.016f, 0.009f, 0.004f}, Quat::identity(), {1.0f, 0.66f, 0.14f, 1.0f});
             } else {
-                emitPart(NpcBone::Neck, neckMesh, MaterialId::DarkComposite, {0.26f, 0.28f, 0.30f}, 0.82f, 0.35f, 0.8f);
+                armor.addChamferedBox(o + Vec3{0.0f, 0.125f, 0.205f}, {0.140f, 0.190f, 0.076f}, 0.022f);
+                for (float sx : {-1.0f, 1.0f}) trim.addCylinder(o + Vec3{sx * 0.130f, 0.29f, 0.22f}, o + Vec3{sx * 0.150f, 0.32f, 0.24f}, 0.022f, 0.014f, 10);
             }
+            // Shoulder harness straps over the garment
+            // (traced over the garment surface from the pack, across the trapezius, down the chest)
+            for (float sx : {-1.0f, 1.0f}) {
+                const Vec3 C{sx * 0.100f, 1.330f, 0.010f};
+                const int N = 22;
+                Vec3 pts[N + 1], nrm[N + 1];
+                for (int k = 0; k <= N; ++k) {
+                    float ang = lerp(-0.85f, 1.25f, static_cast<float>(k) / N); // back -> over the top -> front
+                    Vec3 dir{0.0f, std::cos(ang), -std::sin(ang)};
+                    Vec3 s = sdf::marchToSurface(outer, C + dir * 0.40f, dir * -1.0f, 0.6f);
+                    nrm[k] = sdf::gradient(outer, s, 0.002f);
+                    pts[k] = s + nrm[k] * 0.0030f;
+                }
+                // Flat 38 mm nylon webbing ribbon (both faces) hugging the garment
+                uint32_t base = static_cast<uint32_t>(webbing.verts.size());
+                for (int k = 0; k <= N; ++k) {
+                    Vec3 tg = (pts[std::min(k + 1, N)] - pts[std::max(k - 1, 0)]).normalized();
+                    Vec3 side = tg.cross(nrm[k]).normalized() * 0.019f;
+                    float v = static_cast<float>(k) * 0.35f;
+                    Vec3 nB = bp.inv[2].transformDir(nrm[k]);
+                    Vec4 tB = RawMeshBuilder::computeTangentForNormal(nB);
+                    webbing.verts.push_back({toBone(NpcBone::SpineUpper, pts[k] - side), nB, {0.0f, v}, tB, {1, 1, 1, 0}});
+                    webbing.verts.push_back({toBone(NpcBone::SpineUpper, pts[k] + side), nB, {1.0f, v}, tB, {1, 1, 1, 0}});
+                }
+                for (int k = 0; k < N; ++k) {
+                    uint32_t a0 = base + k * 2, a1 = a0 + 1, b0 = a0 + 2, b1 = a0 + 3;
+                    webbing.indices.insert(webbing.indices.end(), {a0, b0, b1, a0, b1, a1, a0, b1, b0, a0, a1, b1});
+                }
+            }
+            emitRigid(asset, NpcBone::SpineUpper, armor, MaterialId::PaintedAlloy, isEva ? Vec3{0.82f, 0.83f, 0.85f} : (isTac ? secCol * 1.10f : accCol), 0.52f, 0.68f, 0.85f);
+            emitRigid(asset, NpcBone::SpineUpper, trim, MaterialId::DarkComposite, metalGrey, 0.52f, 0.78f, 0.85f);
+            emitRigid(asset, NpcBone::SpineUpper, webbing, MaterialId::BallisticFabric, {0.16f, 0.17f, 0.18f}, 0.95f, 0.1f, 1.0f, {0, 0, 0}, 1.0f, 1.0f, 4);
+            emitRigid(asset, NpcBone::SpineUpper, glow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
         }
 
-        // ==================== 4. HEAD, FACE, EYES, HAIR & HELMETS ====================
-        {
-            bool showFace = (rec.helmet == NpcHelmetMode::None || rec.helmet == NpcHelmetMode::ClearBubble);
-            if (showFace) {
-                RawMeshBuilder skin, eyes, hair, liner, earpiece, led;
-                addSculptedHumanHead(skin, eyes, hair, rec);
-                addSculptedHairAndBeard(hair, liner, rec);
-
-                // Subtle NASA-punk titanium comms earpiece for bare-headed crew
-                if (rec.helmet == NpcHelmetMode::None && rec.hasEarpiece) {
-                    const Vec3 earPos{0.083f, 0.126f, 0.012f};
-                    earpiece.addChamferedBox(earPos, {0.009f, 0.022f, 0.014f}, 0.003f);
-                    earpiece.addCylinder(earPos + Vec3{0.002f, -0.014f, -0.006f}, earPos + Vec3{-0.014f, -0.036f, -0.056f}, 0.0026f, 0.0022f, 6);
-                    led.addSphere(earPos + Vec3{0.009f, 0.006f, -0.006f}, 0.0032f, 6, 6, {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
-                }
-
-                emitPart(NpcBone::Head, skin, MaterialId::HumanSkin, rec.skinTone, 0.96f, 0.0f, 0.72f, {0, 0, 0}, 1.0f, 1.0f, 8);
-                emitPart(NpcBone::Head, eyes, MaterialId::HumanEye, rec.eyeColor, 0.85f, 0.0f, 0.65f, {0, 0, 0}, 1.0f, 1.0f, 64);
-                emitPart(NpcBone::Head, hair, MaterialId::HumanHair, rec.hairColor, 0.92f, 0.15f, 1.05f, {0, 0, 0}, 1.0f, 1.0f, 16);
-                emitPart(NpcBone::Head, liner, MaterialId::BallisticFabric, {0.16f, 0.17f, 0.20f}, 0.92f, 0.12f, 0.95f, {0, 0, 0}, 1.0f, 1.5f, 4);
-                emitPart(NpcBone::Head, earpiece, MaterialId::TitaniumTruss, {0.65f, 0.68f, 0.72f}, 0.35f, 0.92f, 0.6f);
-                emitPart(NpcBone::Head, led, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.2f, 0.1f, 0.1f, {1, 1, 1}, 5.5f);
-            }
-
-            // Helmet Shells & Visors!
-            const Vec3 hc{0.0f, 0.122f, 0.008f};
-            if (rec.helmet == NpcHelmetMode::ClearBubble || rec.helmet == NpcHelmetMode::GoldEva) {
-                RawMeshBuilder shell, darkRim, lampGlow, goldVisor, clearDome;
-                // Rear hard-shell EVA housing (wraps sides & back so front visor aperture frames face cleanly)
-                size_t v0 = shell.verts.size(), i0 = shell.indices.size();
-                int stacks = 20, slices = 30;
-                for (int i = 0; i <= stacks; ++i) {
-                    float v = static_cast<float>(i) / stacks;
-                    float phi = lerp(0.06f * PIf, 0.88f * PIf, v);
-                    float sp = std::sin(phi), cp = std::cos(phi);
-                    for (int j = 0; j <= slices; ++j) {
-                        float u = static_cast<float>(j) / slices;
-                        // Wrap rear & side 225 degrees (+0.37*PI through +PI to +1.63*PI), leaving front visor open
-                        float th = lerp(0.37f * PIf, 1.63f * PIf, u);
-                        Vec3 pos = hc + Vec3{sp * std::sin(th) * 0.146f, cp * 0.152f, -sp * std::cos(th) * 0.158f};
-                        shell.verts.push_back({pos, {0, 1, 0}, {u * 2.0f, v * 2.0f}, {1, 0, 0, 1}, {1, 1, 1, 0}});
-                    }
-                }
-                int cols = slices + 1;
-                for (int i = 0; i < stacks; ++i) {
-                    for (int j = 0; j < slices; ++j) {
-                        uint32_t a = static_cast<uint32_t>(v0 + i * cols + j);
-                        uint32_t c = static_cast<uint32_t>(v0 + i * cols + j + 1);
-                        uint32_t d = static_cast<uint32_t>(v0 + (i + 1) * cols + j + 1);
-                        uint32_t e = static_cast<uint32_t>(v0 + (i + 1) * cols + j);
-                        shell.indices.push_back(a); shell.indices.push_back(c); shell.indices.push_back(d);
-                        shell.indices.push_back(a); shell.indices.push_back(d); shell.indices.push_back(e);
-                    }
-                }
-                recomputeSmoothNormals(shell, v0, i0);
-
-                // Sleek integrated sun-glare brow rim + machined neck ring + compact dual LED helmet lamps
-                darkRim.addTorus(hc + Vec3{0.0f, -0.102f, 0.0f}, {0, 1, 0}, 0.120f, 0.011f, 28, 8);
-                for (float sx : {-1.0f, 1.0f}) {
-                    darkRim.addChamferedBox(hc + Vec3{sx * 0.142f, 0.018f, -0.022f}, {0.015f, 0.020f, 0.036f}, 0.005f);
-                    lampGlow.addSphere(hc + Vec3{sx * 0.144f, 0.018f, -0.058f}, 0.009f, 8, 8, {0.95f, 0.96f, 1.0f, 1.0f});
-                }
-
-                // Curved Front Visor Dome (Clear Polycarbonate OR 24k Gold Vapor!)
-                if (rec.helmet == NpcHelmetMode::ClearBubble) {
-                    clearDome.addSphere(hc + Vec3{0.0f, 0.002f, -0.010f}, 0.136f, 24, 30);
-                    emitPart(NpcBone::Head, clearDome, MaterialId::GlassCanopy, {0.95f, 0.98f, 1.0f}, 0.04f, 0.05f, 0.2f, {0, 0, 0}, 1.0f, 1.0f, 32, true);
-                } else {
-                    goldVisor.addSphere(hc + Vec3{0.0f, 0.002f, -0.012f}, 0.136f, 24, 30);
-                    emitPart(NpcBone::Head, goldVisor, MaterialId::KaptonGold, {1.0f, 0.86f, 0.44f}, 0.10f, 1.0f, 0.16f);
-                }
-
-                emitPart(NpcBone::Head, shell, MaterialId::PaintedAlloy, isEva ? Vec3{0.86f, 0.86f, 0.84f} : suitCol * 1.10f, 0.42f, 0.55f, 0.72f);
-                emitPart(NpcBone::Head, darkRim, MaterialId::TitaniumTruss, {0.58f, 0.62f, 0.66f}, 0.38f, 0.88f, 0.7f);
-                emitPart(NpcBone::Head, lampGlow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 5.5f);
-            } else if (rec.helmet == NpcHelmetMode::TacticalSealed) {
-                RawMeshBuilder shell, darkMask, visorStrip;
-                // Faceted Angular Ballistic Tactical Helmet (TOD Centurion / Driftborn Raider / Kestrel)
-                shell.addOctagonalHull(hc + Vec3{0, 0.02f, 0.0f}, 0.145f, -0.138f, 0.125f, 0.118f, 0.095f, 0.092f, 0.32f, {1, 1, 1, 0}, 2.0f);
-                darkMask.addChamferedBox(hc + Vec3{0, -0.045f, -0.095f}, {0.078f, 0.058f, 0.056f}, 0.016f, Quat::fromEuler(0.16f, 0, 0));
-                for (float sx : {-1.0f, 1.0f}) {
-                    darkMask.addCylinder(hc + Vec3{sx * 0.056f, -0.056f, -0.125f}, hc + Vec3{sx * 0.072f, -0.068f, -0.155f}, 0.022f, 0.020f, 12);
-                }
-                darkMask.addCylinder(hc + Vec3{0.118f, 0.02f, 0.02f}, hc + Vec3{0.125f, 0.24f, 0.02f}, 0.005f, 0.003f, 6);
-                // Recessed glowing optical visor band
-                visorStrip.addChamferedBox(hc + Vec3{0, 0.022f, -0.128f}, {0.088f, 0.022f, 0.022f}, 0.008f, Quat::identity(), {rec.visorGlowColor.x, rec.visorGlowColor.y, rec.visorGlowColor.z, 1.0f});
-
-                emitPart(NpcBone::Head, shell, MaterialId::PaintedAlloy, secCol * 1.15f, 0.48f, 0.72f, 0.85f);
-                emitPart(NpcBone::Head, darkMask, MaterialId::DarkComposite, {0.26f, 0.28f, 0.32f}, 0.62f, 0.68f, 0.9f);
-                emitPart(NpcBone::Head, visorStrip, MaterialId::DarkComposite, {0.05f, 0.05f, 0.05f}, 0.08f, 0.2f, 0.1f, {1, 1, 1}, 4.8f);
-            }
-        }
-
-        // ==================== 5. SHOULDERS, ARMS & ARTICULATED 5-FINGER HANDS ====================
-        float armUv = isEva ? 0.78f : 1.5f;
+        // ==================== 6. HANDS (articulated anatomical sculpt / gloves) + PROPS ====================
         for (int side = 0; side < 2; ++side) {
-            float sx = (side == 0) ? -1.0f : 1.0f;
-            NpcBone bSh = (side == 0) ? NpcBone::LShoulder : NpcBone::RShoulder;
-            NpcBone bUp = (side == 0) ? NpcBone::LUpperArm : NpcBone::RUpperArm;
-            NpcBone bFo = (side == 0) ? NpcBone::LForearm  : NpcBone::RForearm;
-            NpcBone bHa = (side == 0) ? NpcBone::LHand     : NpcBone::RHand;
-
-            // Shoulder Cap / Pauldron (deltoid contour)
-            {
-                RawMeshBuilder shCloth, shArmor;
-                float rS = 0.072f * limbScale * (isEva ? 1.16f : 1.0f);
-                shCloth.addSphere({0, 0, 0}, rS, 14, 18);
-                if (isTac || isEva) {
-                    shArmor.addChamferedBox({sx * 0.032f, 0.018f, 0.0f}, {0.056f, 0.068f, 0.074f}, 0.020f, Quat::fromEuler(0, 0, -sx * 0.25f));
-                }
-                emitPart(bSh, shCloth, suitMat, suitCol, 0.92f, 0.22f, 0.95f, {0, 0, 0}, 1.0f, armUv, 4);
-                emitPart(bSh, shArmor, MaterialId::PaintedAlloy, isEva ? Vec3{0.84f, 0.85f, 0.87f} : accCol * 0.85f, 0.50f, 0.65f, 0.85f);
-            }
-
-            // Upper Arm (origin at shoulder joint -> smooth rounded elbow cap at y = -0.285m)
-            {
-                RawMeshBuilder armCloth, stripe;
-                float bulk = limbScale * (isEva ? 1.16f : (isJacket ? 1.08f : 1.02f));
-                std::vector<OrganicLoftRing> ua = {
-                    {{0,  0.00f, 0.000f}, 0.064f * bulk, 0.066f * bulk, 2.0f, 0.004f, 0.004f, 0.015f, 6, 0.0f},
-                    {{0, -0.10f, -0.002f}, 0.059f * bulk, 0.062f * bulk, 2.1f, 0.006f, 0.006f, 0.020f, 7, 0.4f},
-                    {{0, -0.21f,  0.000f}, 0.053f * bulk, 0.055f * bulk, 2.0f, 0.003f, 0.004f, 0.018f, 6, 0.8f},
-                    {{0, -0.285f, 0.002f}, 0.050f * bulk, 0.051f * bulk, 2.0f, 0.000f, 0.004f, 0.010f, 6, 1.0f}
-                };
-                addOrganicLoft(armCloth, ua, 18, true, true, 1.2f);
-                armCloth.addSphere({0, -0.285f, 0.002f}, 0.052f * bulk, 12, 16); // Seamless bent elbow ball!
-                stripe.addChamferedBox({sx * 0.058f * bulk, -0.095f, 0.0f}, {0.007f, 0.032f, 0.026f}, 0.002f);
-
-                emitPart(bUp, armCloth, suitMat, suitCol, 0.92f, 0.22f, 0.95f, {0, 0, 0}, 1.0f, armUv, 4);
-                emitPart(bUp, stripe, MaterialId::PaintedAlloy, accCol, 0.55f, 0.45f, 0.6f);
-            }
-
-            // Forearm (origin at elbow -> wrist at y = -0.265m) + Left-Wrist M-Slate Display!
-            {
-                RawMeshBuilder faCloth, cuff, mslateGlow;
-                float bulk = limbScale * (isEva ? 1.14f : 1.0f);
-                std::vector<OrganicLoftRing> fa = {
-                    {{0,  0.00f, 0.000f}, 0.051f * bulk, 0.052f * bulk, 2.0f, 0.004f, 0.004f, 0.014f, 6, 0.0f},
-                    {{0, -0.09f, -0.002f}, 0.047f * bulk, 0.049f * bulk, 2.1f, 0.004f, 0.004f, 0.016f, 6, 0.4f},
-                    {{0, -0.20f,  0.000f}, 0.039f * bulk, 0.040f * bulk, 2.0f, 0.002f, 0.002f, 0.012f, 6, 0.85f},
-                    {{0, -0.265f, 0.000f}, 0.036f * bulk, 0.036f * bulk, 2.0f, 0.000f, 0.000f, 0.008f, 6, 1.0f}
-                };
-                addOrganicLoft(faCloth, fa, 18, true, true, 1.2f);
-                cuff.addTorus({0, -0.245f, 0}, {0, 1, 0}, 0.040f * bulk, 0.007f, 16, 6);
-                if (side == 0) {
-                    cuff.addChamferedBox({-0.040f * bulk, -0.175f, -0.015f}, {0.012f, 0.044f, 0.026f}, 0.004f);
-                    mslateGlow.addBox({-0.052f * bulk, -0.175f, -0.015f}, {0.003f, 0.032f, 0.018f}, Quat::identity(), {1.0f, 0.68f, 0.18f, 1.0f});
-                }
-                if (isTac) {
-                    cuff.addChamferedBox({sx * 0.022f, -0.125f, 0.015f}, {0.038f * bulk, 0.088f, 0.044f * bulk}, 0.010f);
-                }
-
-                emitPart(bFo, faCloth, suitMat, suitCol, 0.92f, 0.22f, 0.95f, {0, 0, 0}, 1.0f, armUv, 4);
-                emitPart(bFo, cuff, MaterialId::DarkComposite, {0.34f, 0.36f, 0.40f}, 0.52f, 0.78f, 0.8f);
-                emitPart(bFo, mslateGlow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 1.75f);
-            }
-
-            // Articulated 5-Finger Hand (Skin or Insulated Tactical/EVA Glove) + Handheld Prop!
-            {
-                RawMeshBuilder hand;
-                float hs = limbScale * (bareHands ? 0.96f : 1.08f);
-                hand.addChamferedBox({0.0f, -0.046f * hs, -0.005f}, {0.020f * hs, 0.046f * hs, 0.040f * hs}, 0.009f);
-                const float fZ[4] = {-0.028f, -0.009f, 0.010f, 0.028f};
-                const float fLen[4] = {0.068f, 0.075f, 0.070f, 0.056f};
-                for (int f = 0; f < 4; ++f) {
-                    float fl = fLen[f] * hs;
-                    Vec3 kn{0.0f, -0.086f * hs, fZ[f] * hs};
-                    Vec3 mid{-sx * 0.012f * hs, kn.y - fl * 0.55f, fZ[f] * hs};
-                    Vec3 tip{-sx * 0.028f * hs, kn.y - fl * 0.92f, fZ[f] * hs};
-                    hand.addCylinder(kn, mid, 0.0095f * hs, 0.0085f * hs, 8);
-                    hand.addCylinder(mid, tip, 0.0085f * hs, 0.0068f * hs, 8);
-                }
-                Vec3 th0{-sx * 0.010f * hs, -0.036f * hs, -0.036f * hs};
-                Vec3 th1{-sx * 0.026f * hs, -0.066f * hs, -0.052f * hs};
-                Vec3 th2{-sx * 0.032f * hs, -0.094f * hs, -0.044f * hs};
-                hand.addCylinder(th0, th1, 0.011f * hs, 0.0095f * hs, 8);
-                hand.addCylinder(th1, th2, 0.0095f * hs, 0.0080f * hs, 8);
-
+            NpcBone bHa = side == 0 ? NpcBone::LHand : NpcBone::RHand;
+            NpcBone bFo = side == 0 ? NpcBone::LForearm : NpcBone::RForearm;
+            HandSculpt hand;
+            hand.sx = side == 0 ? -1.0f : 1.0f;
+            hand.scale = lerp(1.03f, 0.91f, ap.slim) * (isEva ? 1.06f : 1.0f);
+            hand.dilate = isEva ? 0.0055f : (isTac ? 0.0022f : 0.0f);
+            float grip = 0.12f;
+            bool point = false;
+            if (side == 0 && rec.prop == NpcPropMode::Datapad) grip = 0.55f;
+            if (side == 1 && rec.prop == NpcPropMode::Datapad && rec.pose == NpcPose::DatapadInspect) { grip = 0.62f; point = true; }
+            if (side == 1 && (rec.prop == NpcPropMode::Carbine || rec.prop == NpcPropMode::Welder || rec.prop == NpcPropMode::Mug)) grip = 0.92f;
+            if (side == 0 && rec.pose == NpcPose::GuardRifle) grip = 0.72f;
+            if (rec.pose == NpcPose::ArmsCrossed) grip = 0.38f;
+            hand.setPose(1.0f, grip, point);
+            float sc = hand.scale;
+            sdf::SdfMesh hm = sdf::polygonize(hand, Vec3{-0.055f, -0.205f, -0.085f} * sc, Vec3{0.055f, 0.060f, 0.065f} * sc, R.hand * (bareHands ? 1.0f : 1.25f));
+            RawMeshBuilder hb;
+            appendSdfMesh(hb, hm, [&](Vertex& v) {
+                float ao = sdfAO(hand, v.pos, v.normal, 0.0016f, 70.0f);
                 if (bareHands) {
-                    emitPart(bHa, hand, MaterialId::HumanSkin, rec.skinTone, 0.96f, 0.0f, 0.72f, {0, 0, 0}, 1.0f, 1.0f, 8);
+                    float nail, palm, knuckle;
+                    hand.paint(v.pos, nail, palm, knuckle);
+                    Vec3 c{ao, ao, ao};
+                    c = lerp(c, Vec3{1.10f, 0.92f, 0.88f} * ao, palm * 0.55f);
+                    c = lerp(c, Vec3{0.92f, 0.76f, 0.74f} * ao, knuckle * 0.35f);
+                    c = lerp(c, Vec3{1.18f, 0.98f, 0.96f}, nail * 0.75f);
+                    v.color = paintToVColor(c);
                 } else {
-                    emitPart(bHa, hand, MaterialId::DarkComposite, {0.34f, 0.36f, 0.40f}, 0.72f, 0.35f, 0.9f);
+                    v.color = {ao, ao, ao, 0.0f};
                 }
+            });
+            if (bareHands)
+                emitRigid(asset, bHa, hb, MaterialId::HumanSkin, rec.skinTone, 1.0f, 0.0f, 0.5f, {0, 0, 0}, 1.0f, 16.0f, 8 | 128);
+            else
+                emitRigid(asset, bHa, hb, isEva ? MaterialId::QuiltedNomex : MaterialId::DarkComposite, isEva ? Vec3{0.80f, 0.80f, 0.78f} : Vec3{0.24f, 0.25f, 0.27f},
+                          0.85f, 0.2f, 0.8f, {0, 0, 0}, 1.0f, 6.0f, (isEva ? 4 : 0) | 128);
 
-                // Handheld Props (Datapad in Left Hand, Welder / Carbine / Mug in Right Hand!)
-                if (side == 0 && rec.prop == NpcPropMode::Datapad) {
-                    RawMeshBuilder frame, screen;
-                    Quat padRot = Quat::fromEuler(-0.32f, 0.18f, -0.10f);
-                    frame.addChamferedBox({0.032f, -0.088f, -0.032f}, {0.092f, 0.008f, 0.066f}, 0.004f, padRot);
-                    screen.addBox({0.032f, -0.079f, -0.036f}, {0.078f, 0.003f, 0.052f}, padRot, {1.0f, 0.65f, 0.18f, 1.0f});
-                    emitPart(bHa, frame, MaterialId::DarkComposite, {0.30f, 0.32f, 0.36f}, 0.45f, 0.78f, 0.7f);
-                    emitPart(bHa, screen, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
-                } else if (side == 1 && rec.prop == NpcPropMode::Welder) {
-                    RawMeshBuilder body, tip, arc;
-                    body.addChamferedBox({0.0f, -0.08f, -0.09f}, {0.026f, 0.042f, 0.125f}, 0.008f);
-                    tip.addCylinder({0.0f, -0.08f, -0.21f}, {0.0f, -0.08f, -0.34f}, 0.015f, 0.009f, 10);
-                    arc.addSphere({0.0f, -0.08f, -0.35f}, 0.018f, 8, 8, {0.38f, 0.88f, 1.0f, 1.0f});
-                    emitPart(bHa, body, MaterialId::PaintedAlloy, {0.90f, 0.56f, 0.14f}, 0.52f, 0.55f, 0.8f);
-                    emitPart(bHa, tip, MaterialId::TitaniumTruss, {0.82f, 0.64f, 0.44f}, 0.32f, 0.95f, 0.7f);
-                    emitPart(bHa, arc, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 6.5f);
-                } else if (side == 1 && rec.prop == NpcPropMode::Carbine) {
-                    RawMeshBuilder rcv, bbl, optic;
-                    // MMC Vector-0G / ALO BR-22 Carbine aligned along -Z from right hand grip!
-                    rcv.addChamferedBox({0.0f, -0.04f, -0.14f}, {0.028f, 0.056f, 0.24f}, 0.008f);
-                    rcv.addChamferedBox({0.0f, -0.10f, -0.18f}, {0.018f, 0.068f, 0.032f}, 0.005f, Quat::fromEuler(-0.18f, 0, 0)); // Magazine
-                    rcv.addChamferedBox({0.0f, -0.045f, 0.16f}, {0.024f, 0.052f, 0.11f}, 0.008f); // Stock
-                    bbl.addCylinder({0.0f, -0.025f, -0.38f}, {0.0f, -0.025f, -0.58f}, 0.013f, 0.011f, 10);
-                    bbl.addChamferedBox({0.0f, 0.032f, -0.10f}, {0.018f, 0.024f, 0.068f}, 0.005f); // Optic rail
-                    optic.addBox({0.0f, 0.032f, -0.169f}, {0.011f, 0.011f, 0.003f}, Quat::identity(), {1.0f, 0.56f, 0.14f, 1.0f});
-                    emitPart(bHa, rcv, MaterialId::DarkComposite, {0.26f, 0.28f, 0.32f}, 0.58f, 0.62f, 0.85f);
-                    emitPart(bHa, bbl, MaterialId::TitaniumTruss, {0.58f, 0.62f, 0.68f}, 0.38f, 0.90f, 0.7f);
-                    emitPart(bHa, optic, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 4.5f);
-                } else if (side == 1 && rec.prop == NpcPropMode::Mug) {
-                    RawMeshBuilder mug;
-                    mug.addCylinder({0.0f, -0.11f, -0.03f}, {0.0f, -0.01f, -0.03f}, 0.038f, 0.042f, 16);
-                    emitPart(bHa, mug, MaterialId::TitaniumTruss, {0.82f, 0.84f, 0.86f}, 0.32f, 0.92f, 0.5f);
-                }
+            // Sleeve cuff / M-Slate wrist display
+            RawMeshBuilder cuff, mslateGlow;
+            float sxF = side == 0 ? -1.0f : 1.0f;
+            float rCuff = lerp(0.0335f, 0.0290f, ap.slim) + (isEva ? 0.018f : 0.0f);
+            if (!isEva) cuff.addTorus({0, -0.247f, 0}, {0, 1, 0}, rCuff, 0.0045f, 22, 6);
+            if (side == 0) {
+                cuff.addChamferedBox({sxF * (rCuff + 0.009f), -0.170f, -0.012f}, {0.009f, 0.040f, 0.024f}, 0.004f);
+                mslateGlow.addBox({sxF * (rCuff + 0.0185f), -0.170f, -0.012f}, {0.0015f, 0.030f, 0.017f}, Quat::identity(), {1.0f, 0.68f, 0.18f, 1.0f});
+            }
+            emitRigid(asset, bFo, cuff, MaterialId::DarkComposite, metalGrey, 0.52f, 0.78f, 0.8f);
+            emitRigid(asset, bFo, mslateGlow, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 1.75f);
+
+            // Handheld props (Datapad in left hand; Welder / Carbine / Mug in right)
+            if (side == 0 && rec.prop == NpcPropMode::Datapad) {
+                RawMeshBuilder frame, screen;
+                Quat padRot = Quat::fromEuler(-0.32f, 0.18f, -0.10f);
+                frame.addChamferedBox({0.030f, -0.092f, -0.034f}, {0.090f, 0.0065f, 0.064f}, 0.004f, padRot);
+                screen.addBox({0.030f, -0.085f, -0.037f}, {0.077f, 0.0025f, 0.051f}, padRot, {1.0f, 0.65f, 0.18f, 1.0f});
+                emitRigid(asset, bHa, frame, MaterialId::DarkComposite, {0.30f, 0.32f, 0.36f}, 0.45f, 0.78f, 0.7f);
+                emitRigid(asset, bHa, screen, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 1.85f);
+            } else if (side == 1 && rec.prop == NpcPropMode::Welder) {
+                RawMeshBuilder bodyB, tip, arc;
+                bodyB.addChamferedBox({-0.012f, -0.075f, -0.08f}, {0.022f, 0.022f, 0.115f}, 0.008f);
+                tip.addCylinder({-0.012f, -0.075f, -0.195f}, {-0.012f, -0.075f, -0.32f}, 0.013f, 0.008f, 12);
+                arc.addSphere({-0.012f, -0.075f, -0.33f}, 0.016f, 8, 8, {0.38f, 0.88f, 1.0f, 1.0f});
+                emitRigid(asset, bHa, bodyB, MaterialId::PaintedAlloy, {0.90f, 0.56f, 0.14f}, 0.52f, 0.55f, 0.8f);
+                emitRigid(asset, bHa, tip, MaterialId::TitaniumTruss, {0.82f, 0.64f, 0.44f}, 0.32f, 0.95f, 0.7f);
+                emitRigid(asset, bHa, arc, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 6.5f);
+            } else if (side == 1 && rec.prop == NpcPropMode::Carbine) {
+                RawMeshBuilder rcv, bbl, optic;
+                rcv.addChamferedBox({-0.010f, -0.04f, -0.14f}, {0.026f, 0.054f, 0.24f}, 0.008f);
+                rcv.addChamferedBox({-0.010f, -0.10f, -0.18f}, {0.017f, 0.066f, 0.031f}, 0.005f, Quat::fromEuler(-0.18f, 0, 0));
+                rcv.addChamferedBox({-0.010f, -0.045f, 0.16f}, {0.022f, 0.050f, 0.11f}, 0.008f);
+                bbl.addCylinder({-0.010f, -0.025f, -0.38f}, {-0.010f, -0.025f, -0.58f}, 0.012f, 0.010f, 12);
+                bbl.addChamferedBox({-0.010f, 0.030f, -0.10f}, {0.017f, 0.022f, 0.066f}, 0.005f);
+                optic.addBox({-0.010f, 0.030f, -0.167f}, {0.010f, 0.010f, 0.003f}, Quat::identity(), {1.0f, 0.56f, 0.14f, 1.0f});
+                emitRigid(asset, bHa, rcv, MaterialId::DarkComposite, {0.26f, 0.28f, 0.32f}, 0.58f, 0.62f, 0.85f);
+                emitRigid(asset, bHa, bbl, MaterialId::TitaniumTruss, {0.58f, 0.62f, 0.68f}, 0.38f, 0.90f, 0.7f);
+                emitRigid(asset, bHa, optic, MaterialId::DarkComposite, {0.1f, 0.1f, 0.1f}, 0.1f, 0.1f, 0.1f, {1, 1, 1}, 4.5f);
+            } else if (side == 1 && rec.prop == NpcPropMode::Mug) {
+                RawMeshBuilder mug;
+                mug.addCylinder({-0.024f, -0.115f, -0.035f}, {-0.024f, -0.020f, -0.035f}, 0.036f, 0.040f, 20);
+                mug.addTorus({-0.024f, -0.068f, 0.010f}, {1, 0, 0}, 0.018f, 0.005f, 14, 6);
+                emitRigid(asset, bHa, mug, MaterialId::TitaniumTruss, {0.82f, 0.84f, 0.86f}, 0.32f, 0.92f, 0.5f);
             }
         }
 
-        // ==================== 6. LEGS, CORRUGATED KNEES & MOLDED MAGNETIC BOOTS ====================
-        for (int side = 0; side < 2; ++side) {
-            float sx = (side == 0) ? -1.0f : 1.0f;
-            NpcBone bTh = (side == 0) ? NpcBone::LThigh : NpcBone::RThigh;
-            NpcBone bSh = (side == 0) ? NpcBone::LShin  : NpcBone::RShin;
-            NpcBone bFt = (side == 0) ? NpcBone::LFoot  : NpcBone::RFoot;
-            Vec3 pantCol = isJacket ? secCol : suitCol;
-            float bulk = limbScale * (isEva ? 1.18f : 1.02f);
-
-            // Thigh (hip joint y=0 -> knee y=-0.43m)
-            {
-                RawMeshBuilder thighCloth, pocket;
-                std::vector<OrganicLoftRing> th = {
-                    {{0,  0.02f, 0.000f}, 0.095f * bulk, 0.098f * bulk, 2.1f, 0.010f, 0.012f, 0.015f, 6, 0.0f},
-                    {{0, -0.14f, -0.004f}, 0.088f * bulk, 0.092f * bulk, 2.1f, 0.012f, 0.010f, 0.018f, 7, 0.35f},
-                    {{0, -0.31f, -0.002f}, 0.072f * bulk, 0.075f * bulk, 2.0f, 0.006f, 0.006f, 0.016f, 6, 0.75f},
-                    {{0, -0.43f,  0.000f}, 0.065f * bulk, 0.067f * bulk, 2.0f, 0.005f, 0.003f, 0.010f, 6, 1.0f}
-                };
-                addOrganicLoft(thighCloth, th, 20, true, true, 1.4f);
-                // Tactical cargo thigh pocket or armor plate
-                pocket.addChamferedBox({sx * 0.085f * bulk, -0.18f, 0.005f}, {0.018f, 0.076f, 0.056f}, 0.006f);
-                emitPart(bTh, thighCloth, suitMat, pantCol, 0.92f, 0.22f, 1.0f, {0, 0, 0}, 1.0f, 1.5f, 4);
-                emitPart(bTh, pocket, isTac ? MaterialId::PaintedAlloy : MaterialId::DarkComposite, isTac ? secCol * 1.1f : pantCol * 0.85f, 0.68f, isTac ? 0.65f : 0.25f, 0.9f);
-            }
-
-            // Shin / Calf (knee y=0 -> ankle y=-0.42m) + Sculpted Knee Pad + Greave
-            {
-                RawMeshBuilder shinCloth, kneePad;
-                std::vector<OrganicLoftRing> sh = {
-                    {{0,  0.01f, 0.000f}, 0.066f * bulk, 0.068f * bulk, 2.0f, 0.008f, 0.004f, 0.014f, 6, 0.0f},
-                    {{0, -0.13f, 0.006f}, 0.068f * bulk, 0.072f * bulk, 2.0f, 0.004f, 0.016f, 0.016f, 6, 0.35f},
-                    {{0, -0.30f, 0.004f}, 0.055f * bulk, 0.058f * bulk, 2.0f, 0.002f, 0.006f, 0.014f, 6, 0.78f},
-                    {{0, -0.41f, 0.000f}, 0.052f * bulk, 0.054f * bulk, 2.0f, 0.002f, 0.002f, 0.010f, 6, 1.0f}
-                };
-                addOrganicLoft(shinCloth, sh, 18, true, true, 1.3f);
-                if (isEva) addAccordionJoint(kneePad, 0.04f, -0.05f, 0.064f * bulk, 0.074f * bulk, 3);
-                kneePad.addChamferedBox({0.0f, -0.015f, -0.072f * bulk}, {0.050f * bulk, 0.060f, 0.024f}, 0.010f);
-                if (isTac) {
-                    kneePad.addChamferedBox({0.0f, -0.21f, -0.062f * bulk}, {0.048f * bulk, 0.118f, 0.022f}, 0.008f);
-                }
-                emitPart(bSh, shinCloth, suitMat, pantCol, 0.92f, 0.22f, 1.0f, {0, 0, 0}, 1.0f, 1.5f, 4);
-                emitPart(bSh, kneePad, MaterialId::DarkComposite, {0.32f, 0.34f, 0.38f}, 0.64f, 0.55f, 0.9f);
-            }
-
-            // Molded Magnetic Space-Boot (ankle y=0 -> sole bottom y=-0.105m)
-            {
-                RawMeshBuilder bootUpper, sole;
-                bootUpper.addChamferedBox({0.0f, -0.032f, -0.025f}, {0.058f, 0.048f, 0.088f}, 0.016f);
-                bootUpper.addChamferedBox({0.0f, -0.056f, -0.105f}, {0.055f, 0.032f, 0.056f}, 0.015f); // Molded toe cap
-                sole.addChamferedBox({0.0f, -0.090f, -0.050f}, {0.063f, 0.018f, 0.128f}, 0.006f);      // Heavy tread sole
-                emitPart(bFt, bootUpper, MaterialId::DarkComposite, {0.26f, 0.28f, 0.32f}, 0.58f, 0.45f, 0.9f);
-                emitPart(bFt, sole, MaterialId::RoverTire, {0.55f, 0.56f, 0.58f}, 0.88f, 0.15f, 1.0f);
+        // ==================== 7. MOLDED MAGNETIC BOOTS ====================
+        {
+            BootSculpt boot;
+            boot.bulk = isEva ? 1.20f : (isTac ? 1.06f : 1.0f);
+            auto upperF = [&](const Vec3& p) { return boot.upper(p); };
+            auto soleF = [&](const Vec3& p) { return boot.sole(p); };
+            float bk = boot.bulk;
+            Vec3 bmin{-0.062f * bk, -0.088f, -0.225f}, bmax{0.062f * bk, 0.17f, 0.095f};
+            sdf::SdfMesh um = sdf::polygonize(upperF, bmin, bmax, R.boot);
+            sdf::SdfMesh sm = sdf::polygonize(soleF, bmin, {bmax.x, -0.050f, bmax.z}, R.boot);
+            RawMeshBuilder ub, sb;
+            appendSdfMesh(ub, um, [&](Vertex& v) { float ao = sdfAO(upperF, v.pos, v.normal, 0.004f, 30.0f); v.color = {ao, ao, ao, 0}; });
+            appendSdfMesh(sb, sm, [&](Vertex& v) { float ao = sdfAO(soleF, v.pos, v.normal, 0.003f, 30.0f); v.color = {ao, ao, ao, 0}; });
+            Vec3 bootCol = isEva ? Vec3{0.80f, 0.80f, 0.78f} : Vec3{0.20f, 0.20f, 0.22f};
+            for (NpcBone bf : {NpcBone::LFoot, NpcBone::RFoot}) {
+                emitRigid(asset, bf, ub, isEva ? MaterialId::QuiltedNomex : MaterialId::DarkComposite, bootCol, 0.75f, 0.25f, 0.9f, {0, 0, 0}, 1.0f, 8.0f, (isEva ? 4 : 0) | 128);
+                emitRigid(asset, bf, sb, MaterialId::RoverTire, {0.42f, 0.43f, 0.45f}, 0.90f, 0.10f, 1.0f, {0, 0, 0}, 1.0f, 10.0f, 128);
             }
         }
-
         return asset;
     }
 };
@@ -1241,6 +1085,7 @@ public:
 class NpcRendererCreator {
 public:
     std::unordered_map<std::string, NpcAsset> cache;
+    std::unordered_map<std::string, std::string> aliases;
 
     // Live interactive Studio Character Creator state
     NpcRecipe studioRecipe;
@@ -1257,16 +1102,16 @@ public:
         registerNpc("crew_4", makePreset(3)); // R. Kowalski — Quartermaster (Bare head, FMC Flight Coverall, Mug)
 
         // Port Vesper Concourse Drydock Dockhands (varied skin, hair, coveralls, clear helmets & welders!)
-        registerNpc("docker_0", makePreset(4)); // Clear-Visor EVA Deckhand inspecting Berth 01
-        registerNpc("docker_1", makePreset(5)); // Flight Coverall Welder
-        registerNpc("docker_2", makePreset(6)); // Gold-Visor EVA Specialist
+        registerNpc("docker_0", makePreset(4), 0.35f); // Clear-Visor EVA Deckhand inspecting Berth 01
+        registerNpc("docker_1", makePreset(5), 0.35f); // Flight Coverall Welder
+        registerNpc("docker_2", makePreset(6), 0.35f); // Gold-Visor EVA Specialist
 
         // Shackleton-4 Surface Outpost Engineers (Clear polycarbonate visor + Gold EVA visor!)
-        registerNpc("surface_0", makePreset(4));
-        registerNpc("surface_1", makePreset(6));
+        registerAlias("surface_0", "docker_0");
+        registerAlias("surface_1", "docker_2");
 
         // Zero-G EVA Driftborn Boarders & Tactical Raiders
-        registerNpc("raider_0", makePreset(7));
+        registerNpc("raider_0", makePreset(7), 0.35f);
 
         // Initialize interactive Studio Creator to Preset 0 (Hero Portrait!)
         loadStudioPreset(0);
@@ -1275,18 +1120,26 @@ public:
     void clear() {
         for (auto& kv : cache) kv.second.destroy();
         cache.clear();
+        aliases.clear();
         studioAsset.destroy();
         studioDirty = true;
     }
 
-    void registerNpc(const std::string& key, const NpcRecipe& recipe) {
+    // detail: 1 = hero close-up resolution, lower = background extras (coarser SDF meshing)
+    void registerNpc(const std::string& key, const NpcRecipe& recipe, float detail = 1.0f) {
+        aliases.erase(key);
         auto it = cache.find(key);
         if (it != cache.end()) it->second.destroy();
-        cache[key] = NpcMeshSculptor::buildNpcAsset(recipe);
+        cache[key] = NpcMeshSculptor::buildNpcAsset(recipe, detail);
     }
 
+    // Share one sculpted asset between several roster keys (identical recipes)
+    void registerAlias(const std::string& key, const std::string& target) { aliases[key] = target; }
+
     const NpcAsset* getNpc(const std::string& key) const {
-        auto it = cache.find(key);
+        auto al = aliases.find(key);
+        const std::string& k = (al != aliases.end()) ? al->second : key;
+        auto it = cache.find(k);
         return (it != cache.end()) ? &it->second : nullptr;
     }
 
@@ -1512,8 +1365,8 @@ public:
         float headIdlePitch = std::sin(t * 0.65f + 1.1f) * 0.04f + clamp(headTrackPitch, -0.32f, 0.28f);
 
         float slim = clamp(rec.buildSlimness, 0.0f, 1.0f);
-        float hipHalf = lerp(0.102f, 0.108f, slim);
-        float shHalf = lerp(0.194f, 0.168f, slim);
+        float hipHalf = npcHipHalf(slim);      // must match the sculpt bind pose
+        float shHalf = npcShoulderHalf(slim);
 
         // Pose-specific joint Euler angles (pitch around X, yaw around Y, roll around Z; +pitch tilts top backward / limb forward)
         Vec3 pelvisOff{0.0f, 0.945f + breath * 0.004f, 0.0f};
@@ -1617,7 +1470,7 @@ public:
         setBone(NpcBone::SpineLower, getBone(NpcBone::Pelvis)     * Mat4::trs({0, 0.085f, 0}, qSpineL, {1, 1, 1}));
         setBone(NpcBone::SpineUpper, getBone(NpcBone::SpineLower) * Mat4::trs({0, 0.195f, 0}, qSpineU, {1, 1, 1}));
         setBone(NpcBone::Neck,       getBone(NpcBone::SpineUpper) * Mat4::trs({0, 0.274f, 0.005f}, qNeck, {1, 1, 1}));
-        setBone(NpcBone::Head,       getBone(NpcBone::Neck)       * Mat4::trs({0, 0.044f, -0.003f}, qHead, {1.12f, 1.10f, 1.10f}));
+        setBone(NpcBone::Head,       getBone(NpcBone::Neck)       * Mat4::trs({0, 0.100f, 0.012f}, qHead, {1, 1, 1}));
 
         setBone(NpcBone::LShoulder,  getBone(NpcBone::SpineUpper) * Mat4::trs({-shHalf, 0.225f, 0.002f}, qLSh, {1, 1, 1}));
         setBone(NpcBone::LUpperArm,  getBone(NpcBone::LShoulder)  * Mat4::trs({0, 0, 0}, qLUp, {1, 1, 1}));
@@ -1638,6 +1491,17 @@ public:
         setBone(NpcBone::RFoot,      getBone(NpcBone::RShin)      * Mat4::trs({0, -0.415f, 0}, qRFt, {1, 1, 1}));
     }
 
+    // Upload the 19 skinning matrices (pose * inverse bind) for GPU-skinned parts
+    static void uploadSkin(GLuint prog, const NpcAsset& asset,
+                           const std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)>& boneMats) {
+        float buf[19 * 16];
+        for (size_t i = 0; i < 19; ++i) {
+            Mat4 s = boneMats[i] * asset.bindInv[i];
+            std::memcpy(buf + i * 16, s.data(), 16 * sizeof(float));
+        }
+        gl::fn.UniformMatrix4fv(gl::fn.GetUniformLocation(prog, "uBones"), 19, GL_FALSE, buf);
+    }
+
     // Cast real solar shadow map geometry for all opaque bones of an NPC
     static void drawNpcShadow(const NpcAsset& asset, const Mat4& worldModel,
                               const std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)>& boneMats,
@@ -1649,15 +1513,24 @@ public:
             gl::fn.BindVertexArray(b.part.vao);
             glDrawElements(GL_TRIANGLES, b.part.indexCount, GL_UNSIGNED_INT, nullptr);
         }
+        if (!asset.skinnedParts.empty()) {
+            GLint locSk = gl::fn.GetUniformLocation(progShadow, "uSkinned");
+            gl::fn.UniformMatrix4fv(locModel, 1, GL_FALSE, worldModel.data());
+            uploadSkin(progShadow, asset, boneMats);
+            gl::fn.Uniform1i(locSk, 1);
+            for (const auto& s : asset.skinnedParts) {
+                gl::fn.BindVertexArray(s.part.vao);
+                glDrawElements(GL_TRIANGLES, s.part.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+            gl::fn.Uniform1i(locSk, 0);
+        }
     }
 
     // Render all opaque + transparent (clear polycarbonate visor) parts of an NPC with PBR/SSS/Hair/Eye shaders!
     static void drawNpc(const NpcAsset& asset, const Mat4& worldModel,
                         const std::array<Mat4, static_cast<size_t>(NpcBone::COUNT)>& boneMats,
                         GLuint progPbr, const MaterialLibrary& materials, bool isInterior) {
-        auto drawPart = [&](const BonePartBinding& b) {
-            const MeshPart& part = b.part;
-            Mat4 m = worldModel * boneMats[static_cast<size_t>(b.bone)];
+        auto drawMesh = [&](const MeshPart& part, const Mat4& m) {
             int flags = part.materialFlags;
             if (part.material == MaterialId::HumanSkin) flags |= 8;
             if (part.material == MaterialId::HumanHair) flags |= 16;
@@ -1687,8 +1560,16 @@ public:
             gl::fn.BindVertexArray(part.vao);
             glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_INT, nullptr);
         };
+        auto drawPart = [&](const BonePartBinding& b) { drawMesh(b.part, worldModel * boneMats[static_cast<size_t>(b.bone)]); };
 
         for (const auto& b : asset.opaqueParts) drawPart(b);
+        if (!asset.skinnedParts.empty()) {
+            GLint locSk = gl::fn.GetUniformLocation(progPbr, "uSkinned");
+            uploadSkin(progPbr, asset, boneMats);
+            gl::fn.Uniform1i(locSk, 1);
+            for (const auto& s : asset.skinnedParts) drawMesh(s.part, worldModel);
+            gl::fn.Uniform1i(locSk, 0);
+        }
 
         if (!asset.transparentParts.empty()) {
             glEnable(GL_BLEND);

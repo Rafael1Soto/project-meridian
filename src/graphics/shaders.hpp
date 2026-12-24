@@ -8,10 +8,19 @@ namespace meridian::shaders {
 inline const char* SHADOW_VS = R"GLSL(
 #version 330 core
 layout(location = 0) in vec3 aPos;
+layout(location = 5) in vec4 aBoneIdx;
+layout(location = 6) in vec4 aBoneW;
 uniform mat4 uLightSpace;
 uniform mat4 uModel;
+uniform int uSkinned;
+uniform mat4 uBones[19];
 void main() {
-    gl_Position = uLightSpace * uModel * vec4(aPos, 1.0);
+    mat4 M = uModel;
+    if (uSkinned != 0) {
+        M = uModel * (uBones[int(aBoneIdx.x + 0.5)] * aBoneW.x + uBones[int(aBoneIdx.y + 0.5)] * aBoneW.y +
+                      uBones[int(aBoneIdx.z + 0.5)] * aBoneW.z + uBones[int(aBoneIdx.w + 0.5)] * aBoneW.w);
+    }
+    gl_Position = uLightSpace * M * vec4(aPos, 1.0);
 }
 )GLSL";
 
@@ -30,10 +39,14 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
 layout(location = 3) in vec4 aTangent; // xyz = tangent, w = handedness
 layout(location = 4) in vec4 aColor;   // rgb = per-vertex tint/wear, a = emissive mask
+layout(location = 5) in vec4 aBoneIdx; // GPU linear-blend skinning (NPC skin & garments)
+layout(location = 6) in vec4 aBoneW;
 
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 uniform mat4 uLightSpace;
+uniform int uSkinned;
+uniform mat4 uBones[19];
 
 out vec3 vWorldPos;
 out vec3 vObjPos;
@@ -45,10 +58,15 @@ out vec4 vColor;
 out vec4 vLightSpacePos;
 
 void main() {
-    vec4 wp = uModel * vec4(aPos, 1.0);
+    mat4 M = uModel;
+    if (uSkinned != 0) {
+        M = uModel * (uBones[int(aBoneIdx.x + 0.5)] * aBoneW.x + uBones[int(aBoneIdx.y + 0.5)] * aBoneW.y +
+                      uBones[int(aBoneIdx.z + 0.5)] * aBoneW.z + uBones[int(aBoneIdx.w + 0.5)] * aBoneW.w);
+    }
+    vec4 wp = M * vec4(aPos, 1.0);
     vWorldPos = wp.xyz;
     vObjPos = aPos;
-    mat3 nMat = mat3(transpose(inverse(uModel)));
+    mat3 nMat = mat3(transpose(inverse(M)));
     vec3 N = normalize(nMat * aNormal);
     vec3 T = normalize(nMat * aTangent.xyz);
     T = normalize(T - dot(T, N) * N);
@@ -207,20 +225,20 @@ vec3 evalSkinSSS(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float rough
     float NdotV = max(dot(N, V), 0.001);
 
     // Wavelength-dependent wrapped diffuse (red scatters deepest through dermis, blue least)
-    vec3 wrap = clamp((vec3(ndlRaw) + vec3(0.42, 0.20, 0.10)) / vec3(1.42, 1.20, 1.10), 0.0, 1.0);
+    vec3 wrap = clamp((vec3(ndlRaw) + vec3(0.50, 0.24, 0.12)) / vec3(1.50, 1.24, 1.12), 0.0, 1.0);
     // Warm subdermal blood glow peaking along the shadow terminator
     float termBand = exp(-pow((ndlRaw - 0.06) * 2.8, 2.0));
-    vec3 sssTint = vec3(1.0, 0.34, 0.18) * termBand * 0.24;
+    vec3 sssTint = vec3(0.95, 0.38, 0.24) * termBand * 0.16;
 
     // Dual-lobe specular: crisp epidermal oil glint + broader skin micro-surface lobe
     vec3 H = normalize(V + L);
     vec3 F0 = vec3(0.028);
     vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
-    float rSharp = clamp(roughness * 0.55, 0.16, 0.42);
-    float rBroad = clamp(roughness * 1.15, 0.40, 0.78);
+    float rSharp = clamp(roughness * 0.70, 0.30, 0.50);
+    float rBroad = clamp(roughness * 1.25, 0.50, 0.86);
     float specSharp = (DistributionGGX(N, H, rSharp) * GeometrySmith(N, V, L, rSharp)) / max(4.0 * NdotV * max(ndl, 0.001), 0.001);
     float specBroad = (DistributionGGX(N, H, rBroad) * GeometrySmith(N, V, L, rBroad)) / max(4.0 * NdotV * max(ndl, 0.001), 0.001);
-    vec3 spec = F * (specSharp * 0.35 + specBroad * 0.65) * ndl;
+    vec3 spec = F * (specSharp * 0.22 + specBroad * 0.78) * ndl;
 
     // Back-scatter translucent rim (ears, nose tip, cheekbones)
     float backRim = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0) * pow(clamp(dot(-V, L) * 0.5 + 0.5, 0.0, 1.0), 2.0);
@@ -362,6 +380,16 @@ void main() {
         albedoSample = mix(albedoSample, basaltStrata, rockMask * 0.82);
         orm.g = mix(orm.g, 0.84, rockMask * 0.5);
         nMap.xy += vec2(0.0, (strataBand - 0.5) * 0.35 * rockMask);
+    } else if ((uMaterialFlags & 128) != 0) {
+        // Seamless object-space triplanar projection for UV-less sculpted (SDF) skin & garments
+        vec3 tp = vObjPos * uUVScale;
+        vec3 fn = normalize(cross(dFdx(vObjPos), dFdy(vObjPos)) + vec3(1e-9));
+        vec3 w = pow(abs(fn), vec3(4.0));
+        w /= (w.x + w.y + w.z);
+        vec2 uvX = tp.zy, uvY = tp.xz, uvZ = tp.xy;
+        albedoSample = pow(texture(uAlbedoMap, uvX).rgb * w.x + texture(uAlbedoMap, uvY).rgb * w.y + texture(uAlbedoMap, uvZ).rgb * w.z, vec3(2.2));
+        orm = texture(uORMMap, uvX).rgb * w.x + texture(uORMMap, uvY).rgb * w.y + texture(uORMMap, uvZ).rgb * w.z;
+        nMap = (texture(uNormalMap, uvX).rgb * w.x + texture(uNormalMap, uvY).rgb * w.y + texture(uNormalMap, uvZ).rgb * w.z) * 2.0 - 1.0;
     } else {
         albedoSample = pow(texture(uAlbedoMap, uv).rgb, vec3(2.2));
         orm = texture(uORMMap, uv).rgb;

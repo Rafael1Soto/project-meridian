@@ -258,6 +258,24 @@ static void renderShowcaseFrames(const std::string& outDir, MeridianRenderer& re
     player.concourse.walkPitch = -0.04f;
     player.contextPrompt = "K. VANCE & M. ORLOV // THE BURNOUT CREW  |  [F] HIRE  |  [N] NPC CREATOR";
     capture("15_npc_concourse_closeup.png", 136.0f);
+
+    // Shot 16: NPC Studio Macro Face — K. Vance (SDF-sculpted skull, eyelids, wet corneas, strand brows & lashes)
+    player.contextPrompt.clear();
+    player.mode = PlayerMode::NpcStudio;
+    renderer.npcCreator.loadStudioPreset(0);
+    player.studioYaw = 0.30f;
+    player.studioPitch = 0.02f;
+    player.studioDist = 0.70f;
+    player.studioTargetY = 1.64f;
+    capture("16_npc_macro_face_vance.png", 142.0f);
+
+    // Shot 17: NPC Studio Macro Face — S. Chen (slender build, tied bun, clean-shaven)
+    renderer.npcCreator.loadStudioPreset(2);
+    player.studioYaw = -0.34f;
+    player.studioPitch = 0.02f;
+    player.studioDist = 0.72f;
+    player.studioTargetY = 1.60f;
+    capture("17_npc_macro_face_chen.png", 148.0f);
 }
 
 int main(int argc, char** argv) {

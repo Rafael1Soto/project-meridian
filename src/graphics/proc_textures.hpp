@@ -916,7 +916,7 @@ private:
                 base.x += (vascular - 0.5f) * 0.045f;
                 base.y -= (vascular - 0.5f) * 0.028f + freckle * 0.06f;
                 base.z -= (vascular - 0.5f) * 0.035f + freckle * 0.09f;
-                base *= (0.95f + 0.08f * macro) * (1.0f - porePit * 0.045f - crease * 0.025f);
+                base *= (0.97f + 0.05f * macro) * (1.0f - porePit * 0.05f - crease * 0.03f);
 
                 h[static_cast<size_t>(y) * S + x] = 0.58f - porePit * 0.14f - crease * 0.065f + (macro - 0.5f) * 0.04f;
                 size_t i = (static_cast<size_t>(y) * S + x) * 3;
@@ -924,7 +924,7 @@ private:
                 dst.alb[i + 1] = toByte(base.y);
                 dst.alb[i + 2] = toByte(base.z);
                 dst.orm[i + 0] = toByte(clamp(0.92f - porePit * 0.16f - crease * 0.08f, 0.65f, 1.0f));
-                dst.orm[i + 1] = toByte(clamp(0.44f + (macro - 0.5f) * 0.12f + porePit * 0.10f, 0.30f, 0.66f));
+                dst.orm[i + 1] = toByte(clamp(0.55f + (macro - 0.5f) * 0.10f + porePit * 0.10f, 0.42f, 0.74f));
                 dst.orm[i + 2] = toByte(0.0f);
             }
         }
@@ -992,15 +992,17 @@ private:
                 float fold = noise::fbm2D(u * 5.0f, v * 5.0f, 4, 5, 4517u);
                 float wear = noise::fbm2D(u * 12.0f + 4.1f, v * 12.0f + 1.9f, 3, 12, 4549u);
 
-                float lum = clamp(0.84f + 0.14f * fold + 0.04f * weave + 0.04f * ripGrid - seam * 0.18f + stitch * 0.09f, 0.45f, 1.0f);
+                // (seams/stitches are now sculpted into the garment geometry; keep the weave subtle so it reads at close range)
+                (void)stitch;
+                float lum = clamp(0.86f + 0.10f * fold + 0.035f * weave + 0.012f * ripGrid, 0.45f, 1.0f);
                 lum *= (0.94f + 0.08f * wear);
 
-                h[static_cast<size_t>(y) * S + x] = 0.45f + 0.16f * fold + 0.05f * weave + 0.07f * ripGrid - seam * 0.16f + stitch * 0.12f;
+                h[static_cast<size_t>(y) * S + x] = 0.45f + 0.12f * fold + 0.06f * weave + 0.025f * ripGrid;
                 size_t i = (static_cast<size_t>(y) * S + x) * 3;
                 dst.alb[i + 0] = toByte(lum);
                 dst.alb[i + 1] = toByte(lum * 0.995f);
                 dst.alb[i + 2] = toByte(lum * 0.99f);
-                dst.orm[i + 0] = toByte(clamp(0.76f + 0.22f * fold - seam * 0.28f, 0.35f, 1.0f));
+                dst.orm[i + 0] = toByte(clamp(0.84f + 0.14f * fold, 0.35f, 1.0f));
                 dst.orm[i + 1] = toByte(clamp(0.76f + 0.14f * (1.0f - wear) - ripGrid * 0.06f, 0.58f, 0.94f));
                 dst.orm[i + 2] = toByte(0.03f);
             }
